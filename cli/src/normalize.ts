@@ -1,3 +1,4 @@
+
 import type { VerificationResult } from './receipt.js'
 import type { ProofManifest } from './manifest.js'
 import type { ChainProofRecord, TransactionVerification } from './stellar-lookup.js'
@@ -36,6 +37,7 @@ export function classifyVerification(
   chainRecord: ChainProofRecord | null,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): VerificationResult {
+  if (transaction.contractMatch === 'no_invocation') return 'no_contract_invocation'
   if (transaction.contractMatch === false) return 'contract_mismatch'
   const result = computeResult(chainRecord, transaction.status)
   if (!chainRecord) return result
