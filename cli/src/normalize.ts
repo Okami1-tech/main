@@ -1,3 +1,4 @@
+
 import type { VerificationResult } from './receipt.js'
 import type { ProofManifest } from './manifest.js'
 import type { ChainProofRecord, TransactionVerification } from './stellar-lookup.js'
@@ -37,14 +38,29 @@ export function classifyVerification(
   nowSeconds = Math.floor(Date.now() / 1000),
 ): VerificationResult {
   if (transaction.contractMatch === false) return 'contract_mismatch'
+  if (transaction.contractMatch === 'no_invocation') return 'no_contract_invocation'
+
   const result = computeResult(chainRecord, transaction.status)
+
   if (!chainRecord) return result
-  if (chainRecord.videoHash.toLowerCase() !== manifest.videoHash.toLowerCase() ||
-      chainRecord.metadataHash.toLowerCase() !== manifest.metadataHash.toLowerCase() ||
-      chainRecord.tier !== { silent: 1, source: 2, seal: 3 }[manifest.tier]) return 'error'
-  if (result === 'valid' && chainRecord.expiresAt &&
-      BigInt(chainRecord.expiresAt) > 0n &&
-      BigInt(chainRecord.expiresAt) < BigInt(nowSeconds)) return 'expired'
+
+  if (
+    chainRecord.videoHash.toLowerCase() !== manifest.videoHash.toLowerCase() ||
+    chainRecord.metadataHash.toLowerCase() !== manifest.metadataHash.toLowerCase() ||
+    chainRecord.tier !== { silent: 1, source: 2, seal: 3 }[manifest.tier]
+  ) {
+    return 'error'
+  }
+
+  if (
+    result === 'valid' &&
+    chainRecord.expiresAt &&
+    BigInt(chainRecord.expiresAt) > 0n &&
+    BigInt(chainRecord.expiresAt) < BigInt(nowSeconds)
+  ) {
+    return 'expired'
+  }
+
   return result
 }
 
