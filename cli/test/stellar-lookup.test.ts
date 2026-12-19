@@ -48,7 +48,7 @@ function createEnvelope(operation: xdr.Operation): Uint8Array {
     .setTimeout(30)
     .build()
 
-  return transaction.toEnvelope().toXDR()
+  return transaction.toEnvelope().toXdr()
 }
 
 function createContractInvocationEnvelope(
