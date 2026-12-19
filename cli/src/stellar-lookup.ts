@@ -397,7 +397,7 @@ export async function verifyTransaction(
         ledger: response.ledger,
         createdAt: response.createdAt,
         contractMatch: expectedContractId
-          ? checkContractMatch(response.envelopeXdr.toXDR(), expectedContractId)
+          ? checkContractMatch(response.envelopeXdr.toXdr(), expectedContractId)
           : undefined,
       }
 
@@ -421,17 +421,15 @@ export type TransactionVerification = {
  * v1 envelopes contain their operations directly.
  */
 function getEnvelopeOperations(envelope: xdr.TransactionEnvelope): xdr.Operation[] {
-  const parsed = envelope as any
+  switch (envelope.type) {
+    case 'envelopeTypeTxV0':
+      return envelope.v0.tx.operations
 
-  switch (parsed.switch()) {
-    case xdr.EnvelopeType.envelopeTypeTxV0:
-      return parsed.v0().tx().operations()
+    case 'envelopeTypeTx':
+      return envelope.v1.tx.operations
 
-    case xdr.EnvelopeType.envelopeTypeTx:
-      return parsed.v1().tx().operations()
-
-    case xdr.EnvelopeType.envelopeTypeTxFeeBump:
-      return parsed.feeBump().tx().innerTx().v1().tx().operations()
+    case 'envelopeTypeTxFeeBump':
+      return envelope.feeBump.tx.innerTx.v1.tx.operations
 
     default:
       return []
@@ -444,25 +442,25 @@ function getEnvelopeOperations(envelope: xdr.TransactionEnvelope): xdr.Operation
  * of an existing contract address.
  */
 function getInvokedContractId(operation: xdr.Operation): Uint8Array | null {
-  const body = operation.body()
+  const body = operation.body
 
-  if (body.switch() !== xdr.OperationType.invokeHostFunction) {
+  if (body.type !== 'invokeHostFunction') {
     return null
   }
 
-  const hostFunction = body.invokeHostFunctionOp().hostFunction()
+  const hostFunction = body.invokeHostFunctionOp.hostFunction
 
-  if (hostFunction.switch() !== xdr.HostFunctionType.hostFunctionTypeInvokeContract) {
+  if (hostFunction.type !== 'hostFunctionTypeInvokeContract') {
     return null
   }
 
-  const contractAddress = hostFunction.invokeContract().contractAddress()
+  const contractAddress = hostFunction.invokeContract.contractAddress
 
-  if (contractAddress.switch() !== xdr.ScAddressType.scAddressTypeContract) {
+  if (contractAddress.type !== 'scAddressTypeContract') {
     return null
   }
 
-  return contractAddress.contractId()
+  return contractAddress.contractId
 }
 
 /**
@@ -486,7 +484,7 @@ export function checkContractMatch(
 
   try {
     const expectedContractBytes = StrKey.decodeContract(contractId)
-    const envelope = xdr.TransactionEnvelope.fromXDR(Buffer.from(envelopeBytes))
+    const envelope = xdr.TransactionEnvelope.fromXdr(envelopeBytes)
     const operations = getEnvelopeOperations(envelope)
 
     let foundInvocation = false
