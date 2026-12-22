@@ -265,7 +265,7 @@ and `metadata_hash` for content they did not actually review.
 | Issuer must be in the active allowlist (`add_issuer`) before any seal registration | `lib.rs` → `get_issuer_record` |
 | Storage V2 rejects admin/issuer role overlap at grant, transfer, and registration boundaries; V1-to-V2 migration revokes only a conflicting active issuer record | `lib.rs` → `require_issuer_role_available`, `upgrade_storage` |
 | Admin can revoke a compromised issuer at any time (`revoke_issuer`) | `lib.rs` → `revoke_issuer` |
-| `RoleConflict` (`#53`) prevents one address from simultaneously controlling protocol administration and Tier 3 issuance after storage V2 | `lib.rs` → `require_issuer_role_available` |
+| `RoleConflict` (`#93`) prevents one address from simultaneously controlling protocol administration and Tier 3 issuance after storage V2, and prevents conflicting transitions queued for the same authority revision | `lib.rs` → `require_issuer_role_available`, `propose_admin` |
 | `IssuerRevoked` event is emitted on chain | `lib.rs` → `IssuerRevoked` struct |
 | `register_seal` requires `issuer.require_auth()` — the issuer's Stellar keypair must sign | `lib.rs` → `register_seal` |
 | Typed `IssuerAdded` / `IssuerRevoked` events enable off-chain monitoring | `lib.rs` → event structs |
@@ -273,8 +273,8 @@ and `metadata_hash` for content they did not actually review.
 | An issuer read that does not complete is surfaced as `Issuer lookup unavailable` with no trust decision, never as a trusted or unknown issuer | `frontend/src/hooks/useIssuerTrust.ts` |
 
 **Control (#357):** The `revocation_witness` Merkle tree is protocol-bounded at
-`MAX_REVOCATION_WITNESS_DEPTH = 3` (`MAX_REVOCATION_LEAVES = 8`). The Noir
-circuit is fixed at this depth; host tooling (`zk/tools/revocation_depth.py`,
+`MAX_REVOCATION_WITNESS_DEPTH = 16` (`MAX_REVOCATION_LEAVES = 65536`). The Noir
+circuit is parameterised and bounded at this depth; host tooling (`zk/tools/revocation_depth.py`,
 verifier codec) rejects oversized depth before proving so hostile trees cannot
 inflate witness size or proving cost at this boundary. Depth changes require a
 new circuit version.
@@ -365,7 +365,7 @@ network traffic analysis.
 | Nullifier is a Pedersen hash of `(credential_secret, nullifier_secret, video_hash_hi, video_hash_lo)` — does not reveal the secret | `silent_witness/src/main.nr` |
 | `credential_root` is a Pedersen hash of `credential_secret` alone — different roots are unlinkable without the secret | `silent_witness/src/main.nr` |
 | No `source` address stored for Tier 1 registrations | `lib.rs` → `register_anonymous_verified` (source: None) |
-| Sensitive keys (`credentialSecret`, `nullifierSecret`, `proof`, `publicInputs`, `authorization`) are redacted from backend logs | `logging_utils.py` → `SENSITIVE_KEYS` |
+| Sensitive keys (`credentialSecret`, `nullifierSecret`, `proof`, `publicInputs`, `authorization`) and compound names containing a credential stem (`token`, `secret`, `key`, `password`, such as `access_token` or `api_key`) are redacted from backend logs and stored metadata | `logging_utils.py` → `SENSITIVE_KEYS`, `SENSITIVE_STEMS` |
 | `/api/noir/silent-witness` disabled in production (`NOIR_WORKER_ENABLED=false`) | `config.py` → `noir_worker_enabled` |
 | Signed verification receipts are anchored as `sha256(canonical_json(receipt))` only — the receipt JSON, its signature, and its contents are never stored on-chain | `lib.rs` → `commit_receipt_digest` |
 
@@ -637,11 +637,13 @@ must be reconciled against on-chain data for any security-sensitive decision.
 | Mitigation | Location |
 |------------|----------|
 | Seeds are encrypted in `localStorage` via AES-GCM and PBKDF2 | `credentialVault.ts` → `setup` |
+| Imported and stored vault envelopes are bounded (`MAX_VAULT_ENVELOPE_BYTES` = 16 KiB, `MAX_VAULT_CIPHERTEXT_BYTES` = 4 KiB) before ciphertext decoding or PBKDF2 key derivation; failed imports preserve the existing encrypted vault | `credentialVault.ts` → `parseVaultEnvelope`, `importEnvelope`, `unlock` |
 | Vault automatically locks after 15 minutes of inactivity | `credentialVault.ts` → `resetTimeout` |
 | Explicit zeroization when locking or destroying the vault | `credentialVault.ts` → `lock`, `destroy` |
 | Only the encrypted envelope is persisted, not plaintext seeds | `safeStorage.ts` |
+| Cross-tab vault modification detection invalidates stale unlocked sessions and preserves active witness material until explicit recovery | `credentialVault.ts` → `isStale`, `recover`, `safeStorage.ts` → `addCrossTabStorageListener` |
 
-**Residual risk:** Memory scraping by highly privileged malware or malicious browser extensions could potentially read the derived `CryptoKey` or decrypted seeds while the vault is temporarily unlocked. XSS could invoke the vault's unlock method if the password was somehow intercepted (e.g. keylogger).
+**Residual risk:** Memory scraping by highly privileged malware or malicious browser extensions could potentially read the derived `CryptoKey` or decrypted seeds while the vault is temporarily unlocked, or while seeds are quarantined in a stale cross-tab view awaiting explicit recovery (a lock in any tab, or the inactivity auto-lock, discards them). XSS could invoke the vault's unlock method if the password was somehow intercepted (e.g. keylogger).
 
 **Severity:** Low (relies on broader device/browser compromise which is out of scope).
 
@@ -685,7 +687,7 @@ must be reconciled against on-chain data for any security-sensitive decision.
 | BN254 field bounds check on `credentialSecret` / `nullifierSecret` | T6 | `app.py` → `is_field_decimal` |
 | Parameterized SQL (psycopg) for all DB writes | T6, T10 | `db.py` → `insert_proof_event` |
 | Applied migration checksum verification at startup (fail-closed, id/digest-only reporting) | T10 | `migration.py` → `run_migrations`, `verify_migration_checksums` |
-| Sensitive key redaction in structured logs | T5 | `logging_utils.py` → `SENSITIVE_KEYS` |
+| Sensitive key redaction in structured logs | T5 | `logging_utils.py` → `SENSITIVE_KEYS`, `SENSITIVE_STEMS` |
 | Noir worker disabled in production (`NOIR_WORKER_ENABLED=false`) | T4, T5 | `config.py` → `noir_worker_enabled` |
 | Metrics endpoint token-gated | T6 | `app.py` → `metrics` |
 | Request IDs for tracing | T6 | `app.py` → `start_request_context` |
@@ -1040,7 +1042,7 @@ upload and proof endpoints.
 | Property | Guarantee |
 |----------|-----------|
 | Trust boundary | Public HTTP edge; key is the real client IP, never raw forwarded headers |
-| Default windows | embed/extract/register 30/min, silent-witness 20/min, upload-session 60/min, chunk 240/min |
+| Default windows | embed/extract/register 30/min, silent-witness 20/min, aggregate-proof 10/min, upload-session 60/min, chunk 240/min |
 | Failure response | Stable JSON `RATE_LIMITED` envelope with `request_id`; `Retry-After` + `X-RateLimit-*` headers |
 | Privacy | Counters and logs never include media bytes, witness values, secrets, or raw forwarded headers |
 | Malformed input | Oversized/unknown paths still counted per client; spoofed `X-Forwarded-For` ignored unless the peer is a trusted proxy |

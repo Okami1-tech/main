@@ -1,12 +1,23 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from config import NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT
 from tracing import traced
+
+DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS = NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT
+
+
+SubprocessRunner = Callable[..., subprocess.CompletedProcess]
+
+
+def configure_noir_timeout(timeout_seconds: int) -> None:
+    """Apply the validated Noir proof timeout from application configuration."""
+    global DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
+    DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS = timeout_seconds
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -19,6 +30,15 @@ from verifier_inputs import (
     check_aggregation_batch_size,
 )
 
+try:
+    import sys
+    _zk_tools_dir = str(ROOT_DIR / "zk" / "tools")
+    if _zk_tools_dir not in sys.path:
+        sys.path.append(_zk_tools_dir)
+    from validate_prover_inputs import validate_prover_inputs  # type: ignore[import-not-found]
+except ImportError:
+    validate_prover_inputs = None
+
 
 @traced("proof.noir.generate", attributes={"proof.system": "noir"})
 def generate_silent_witness(
@@ -27,9 +47,30 @@ def generate_silent_witness(
     nullifier_secret: str,
     verifier_scope: str = "0",
     epoch: int = 0,
+    *,
+    timeout_seconds: int | None = None,
+    runner: SubprocessRunner | None = None,
 ) -> dict[str, Any]:
     """Generate a single Silent Witness proof."""
-    completed = subprocess.run(
+    if validate_prover_inputs is not None:
+        try:
+            hi_dec = str(int(video_hash[:32], 16)) if len(video_hash) == 64 else video_hash
+            lo_dec = str(int(video_hash[32:], 16)) if len(video_hash) == 64 else video_hash
+            validate_prover_inputs(
+                {
+                    "credential_secret": credential_secret,
+                    "nullifier_secret": nullifier_secret,
+                    "video_hash_hi": hi_dec,
+                    "video_hash_lo": lo_dec,
+                    "verifier_scope": verifier_scope,
+                    "epoch": str(epoch),
+                }
+            )
+        except Exception as exc:
+            raise ValueError(f"Invalid prover inputs: {exc}") from exc
+
+    run = runner if runner is not None else subprocess.run
+    completed = run(
         [
             "powershell",
             "-NoProfile",
@@ -52,7 +93,11 @@ def generate_silent_witness(
         check=False,
         capture_output=True,
         text=True,
-        timeout=int(os.getenv("NOIR_PROOF_TIMEOUT_SECONDS", "180")),
+        timeout=(
+            timeout_seconds
+            if timeout_seconds is not None
+            else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
+        ),
     )
 
     if completed.returncode != 0:
@@ -72,6 +117,9 @@ def generate_aggregated_proof(
     video_hashes: list[str],
     credential_secret: str,
     nullifier_secret: str,
+    *,
+    timeout_seconds: int | None = None,
+    runner: SubprocessRunner | None = None,
 ) -> dict[str, Any]:
     """Generate a bounded aggregated proof for multiple video hashes.
 
@@ -99,21 +147,53 @@ def generate_aggregated_proof(
             f"Batch size must be between {MIN_AGGREGATION_SIZE} and {MAX_AGGREGATION_SIZE} (got {batch_size})"
         ) from exc
 
+    if validate_prover_inputs is not None:
+        try:
+            prover_dict: dict[str, Any] = {
+                "credential_secret": credential_secret,
+                "nullifier_secret": nullifier_secret,
+            }
+            for i, vh in enumerate(video_hashes):
+                prover_dict[f"video_hash_hi_{i}"] = (
+                    str(int(vh[:32], 16)) if len(vh) == 64 else vh
+                )
+                prover_dict[f"video_hash_lo_{i}"] = (
+                    str(int(vh[32:], 16)) if len(vh) == 64 else vh
+                )
+            validate_prover_inputs(
+                prover_dict,
+                required_fields=["credential_secret", "nullifier_secret"],
+            )
+        except Exception as exc:
+            raise ValueError(f"Invalid prover inputs: {exc}") from exc
+
     cmd = [
         "bash",
         str(BATCH_SCRIPT_PATH),
+        "--secrets-stdin",
+        "--video-hashes",
         *video_hashes,
-        credential_secret,
-        nullifier_secret,
     ]
+    secrets_payload = json.dumps(
+        {
+            "credential_secret": credential_secret,
+            "nullifier_secret": nullifier_secret,
+        }
+    )
 
-    completed = subprocess.run(
+    run = runner if runner is not None else subprocess.run
+    completed = run(
         cmd,
+        input=secrets_payload,
         cwd=ROOT_DIR,
         check=False,
         capture_output=True,
         text=True,
-        timeout=int(os.getenv("NOIR_PROOF_TIMEOUT_SECONDS", "300")),
+        timeout=(
+            timeout_seconds
+            if timeout_seconds is not None
+            else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
+        ),
     )
 
     if completed.returncode != 0:

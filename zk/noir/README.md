@@ -35,6 +35,35 @@ the private openings for the browser/native proving path.
 Synthetic vectors: [`fixtures/redacted_ancestry_vectors.json`](fixtures/redacted_ancestry_vectors.json).  
 Spec: [`docs/zk-redacted-ancestry-spec.md`](../../docs/zk-redacted-ancestry-spec.md).
 
+The annotated [`Prover.toml.example`](redacted_ancestry/Prover.toml.example)
+contains complete synthetic inputs for `ra-pos-001-valid-min-depth` from the
+fixture above. Every field is marked public or private, and the public hashes
+were computed by `redacted_ancestry_helper` using the fixture's private witness
+and `depth = 1`. All values are published test data, not real credentials.
+
+To execute the example with the Nargo version pinned in
+[`zk/toolchain.lock.json`](../toolchain.lock.json), run from the repository root
+(back up any local `Prover.toml` inputs before replacing them):
+
+```bash
+(cd zk/noir/redacted_ancestry && cp Prover.toml.example Prover.toml && nargo execute)
+```
+
+Execution passes when all supplied commitments, digests, the ancestry root,
+nullifier and domain tag match their circuit derivations; the operation is
+`redact`; and depth is one of `1`, `2`, `3`, `4`. The parent commitment,
+derivative digest, parameters digest, ancestry root and nullifier must be
+nonzero, as must `credential_secret`, `nullifier_secret`, `parent_blinding`
+and `redaction_seed`. The parent commitment must differ from the derivative
+digest. The example satisfies these conditions using the fixture's depth-1 case.
+
+Expected success lines (exit code `0`):
+
+```text
+[redacted_ancestry] Circuit witness successfully solved
+[redacted_ancestry] Witness saved to target/redacted_ancestry.gz
+```
+
 ```bash
 cd zk/noir/redacted_ancestry && nargo test
 cd zk/noir/redacted_ancestry_helper && nargo test
@@ -72,17 +101,71 @@ Non-membership circuit for the published revocation Merkle tree. Proves a
 
 Key properties:
 
-- **MAX_REVOCATION_WITNESS_DEPTH = 3**: fixed upper bound (`MAX_REVOCATION_LEAVES = 8`).
-  Enforced at circuit structure and mirrored in the registry / verifier codec /
-  `zk/tools/revocation_depth.py`. Depth changes require a new circuit version.
+- **MAX_REVOCATION_WITNESS_DEPTH = 16**: parameterised depth bound up to 16 levels
+  (`MAX_REVOCATION_LEAVES = 65536`). Enforced at circuit structure and mirrored in
+  the registry / verifier codec / `zk/tools/revocation_depth.py`. Depth changes
+  require a new circuit version.
 - **Private leaves**: the verifier learns only the root, not which credentials
   are revoked.
 - **Domain binding**: `HARPOCRATES_REVOCATION_V1` prevents cross-version replay.
 
+Spec: [`docs/zk-revocation-witness-spec.md`](../../docs/zk-revocation-witness-spec.md).
+
+The annotated [`Prover.toml.example`](revocation_witness/Prover.toml.example)
+uses `valid_non_revocation_witness` and the tree in
+[`fixtures/revocation_vectors.json`](fixtures/revocation_vectors.json).
+The synthetic credential secret is `12345`; the tree contains a zero sentinel
+and the Pedersen-hashed revoked identifiers for the seven fixture secrets:
+`33333`, `44444`, `55555`, `66666`, `77777`, `88888`, `99999`, in that order.
+All inputs are published synthetic test data, with every field marked public
+or private.
+
+From the repository root, with the pinned Nargo version (back up any local
+`Prover.toml` inputs before replacing them):
+
+```bash
+(cd zk/noir/revocation_witness && cp Prover.toml.example Prover.toml && nargo execute)
+```
+
+Execution passes when `credential_root = H([credential_secret])`,
+`nullifier = H([credential_secret, nullifier_secret])`, and `revocation_root`
+equals the depth-3 root reconstructed from all eight ordered leaves, where
+`H` is `std::hash::pedersen_hash`. The credential root must differ from every
+leaf. Changing a leaf without updating its root fails the root check; placing
+the credential root in a leaf and updating the tree root fails as `revoked`.
+
+The public revocation root commits to the whole list; it is not an individual
+credential's stored status. The registry manages these separately:
+`revoke_credential_root` updates one credential's status, while
+`set_revocation_root` publishes a list root. Revoking one credential does not
+automatically rebuild or publish the Merkle tree. The contract checks both the
+published root and the individual credential's active status.
+
+The example's `domain_separator` is the raw ASCII field value
+`HARPOCRATES_REVOCATION_V1`, left-padded to 32 bytes, matching the main circuit's
+tests and the contract's `REVOCATION_DOMAIN_SEPARATOR`. It intentionally does
+not use the helper test's hashed domain value or the fixture metadata's
+right-padded `_domain_separator_bytes`. Local circuit execution does not check
+the separator's value. On-chain acceptance additionally requires the expected
+domain, the stored revocation root, an active registered credential, a fresh
+nullifier and a proof accepted by the configured verifier.
+
+Expected success lines (compiler warnings may precede them; exit code `0`):
+
+```text
+[revocation_witness] Circuit witness successfully solved
+[revocation_witness] Witness saved to target/revocation_witness.gz
+```
+
+For both examples, these messages mean the inputs satisfy the circuit and a
+local witness was generated. `nargo execute` does not generate a cryptographic
+proof or perform the contract checks. `nargo test` uses its own test inputs, so
+it does not replace executing the copied example.
+
 ### `revocation_witness_helper`
 
 Helper circuit that derives `credential_root` / `nullifier` and Merkle root
-parameters for the depth-bounded revocation tree (same MAX constants).
+parameters for the depth-bounded revocation tree (same `MAX_REVOCATION_WITNESS_DEPTH = 16` constants).
 
 ### `selective_disclosure`
 
@@ -92,6 +175,10 @@ Attribute-selective circuit behind `frontend/src/selectiveDisclosure.ts`
 types restricted to eq / set-membership / range, and bound to
 `CURRENT_CIRCUIT_VERSION` so a proof from another circuit version cannot be
 replayed against the registry.
+
+Statement, public/private inputs, predicate encoding, schema-binding limits,
+and a reproducible age/country example:
+[Selective Disclosure specification](../../docs/zk-selective-disclosure-spec.md).
 
 ## Constant-time comparisons
 
@@ -118,9 +205,56 @@ bbup
 
 ## Reproducible builds
 
-Toolchain versions, the hermetic environment, artifact normalization rules, and
-resource limits are pinned in [`zk/toolchain.lock.json`](../toolchain.lock.json).
-The double-build reproducibility check is:
+## Reproducible builds and circuit tooling
+
+Circuit artifact building, proof generation, and verification key management are driven by `zk/tools/build_circuits.py`. Toolchain versions, the hermetic environment, artifact normalization rules, and resource limits are pinned in [`zk/toolchain.lock.json`](../toolchain.lock.json).
+
+The cross-circuit public-input compatibility report checks the actual `main`
+public-input order and `Field` types for Silent Witness, redacted ancestry, and
+selective disclosure, then reports encodings for identically named public
+fields. Run it from the repository root:
+
+```bash
+python zk/tools/public_input_compatibility.py
+```
+
+The command prints JSON and exits nonzero if a circuit's public-input order has
+drifted, a shared field lacks an encoding declaration, or an encoding difference
+does not exactly match its reviewed entry in `zk/tools/public_input_compatibility.py`.
+The current reviewed differences are the credential-root derivation, nullifier
+derivations, and public circuit-version values. Video-hash halves and the domain
+tag use the same encodings where they are shared. A new or changed difference
+must be reviewed and recorded explicitly; the report does not normalize values
+or imply that fields with the same name are interchangeable.
+
+For a compatibility gate against a reviewed Git base, pass its commit:
+
+```bash
+python zk/tools/public_input_compatibility.py --base-ref <base-commit>
+```
+
+The gate compares each tracked Noir public signature and circuit version, plus
+the Silent Witness statement descriptor, input-schema frames, and conformance
+vector schemas. A breaking public-input change must increase that circuit's
+version. Silent Witness additionally requires a new versioned frame and vector
+schema while preserving previously reviewed schemas. The `input_schema_version`
+versions the browser input envelope; it is not a substitute for the circuit
+version. CI supplies the pull request base commit automatically.
+
+```bash
+# Unified driver commands:
+python zk/tools/build_circuits.py build               # double build + compare, write manifest
+python zk/tools/build_circuits.py build --verify      # build once, compare to committed manifest
+python zk/tools/build_circuits.py build --single      # build once, write manifest
+python zk/tools/build_circuits.py build --check-coverage  # every circuit pinned? (no toolchain needed)
+python zk/tools/build_circuits.py build <circuit>     # compile a specific circuit and write VK
+python zk/tools/build_circuits.py build <circuit> --prove  # build, execute witness, prove, and verify
+python zk/tools/build_circuits.py generate <circuit> [args...] # generate proof with dynamic secrets
+python zk/tools/build_circuits.py export <circuit>    # export proof, public inputs, and VK as hex JSON
+python zk/tools/build_circuits.py prepare-soroban <circuit> # prepare VK for Soroban contract verifier
+```
+
+The scripts in `zk/noir/scripts/` (`reproducible-build.sh`, `build-silent-witness.sh`, `generate-silent-witness*.sh`, `export-silent-witness-artifacts.ps1`, `prepare-soroban-verifier-artifacts.ps1`, etc.) are thin wrappers around `zk/tools/build_circuits.py`.
 
 ```bash
 zk/noir/scripts/reproducible-build.sh          # build twice, compare, write manifest
@@ -158,17 +292,55 @@ pinned by [`zk/vectors/verifier_conformance_v1.json`](../vectors/verifier_confor
 See [docs/zk-conformance-vectors.md](../../docs/zk-conformance-vectors.md) and
 [docs/zk-fuzzing.md](../../docs/zk-fuzzing.md).
 
+## Protocol domain separation
+
+[`fixtures/protocol_domain_separation_vectors.json`](fixtures/protocol_domain_separation_vectors.json)
+publishes independently derived Pedersen vectors for the configured protocol,
+domain-version, and network fields, plus rejected one-field replay mutations
+and scope-specific nullifiers. The baseline has one configured deployment
+tuple; the frontend's `testnet` / `mainnet` descriptor strings are not separate
+Noir field configurations. Verifier scope and epoch are intentionally bound in
+the scoped-nullifier derivation, not in the deployment-level `domain_tag`.
+`DOMAIN_VERSION_FIELD` and the proof-envelope `circuit_version` are independent
+axes; the latter is constrained by `CURRENT_CIRCUIT_VERSION`.
+
+The vector tags were calculated using the pinned `@aztec/bb.js` 0.87.0
+Pedersen implementation, separately from `expected_domain_tag()` in Noir. The
+Silent Witness tests pin the canonical vector, reject alternate protocol,
+domain-version, and network tags, and prove that a nullifier from one verifier
+scope cannot be reused in another.
+
+## Scoped statement descriptor
+
+[`fixtures/scoped_nullifier_statement_descriptor_v1.json`](fixtures/scoped_nullifier_statement_descriptor_v1.json)
+is the machine-readable scoped-v2 statement descriptor. It lists ordered public
+and private inputs for `silent_witness.main`, the private inputs and public
+outputs for `silent_witness_helper.main`, the public-input order, and the
+canonical encodings. Its `descriptor_sha256` is SHA-256 over canonical JSON
+(sorted keys, compact separators) with that digest field omitted. The descriptor
+also binds to the normalized digests of the reviewed Silent Witness and helper
+ACIR artifacts in [`browser.artifacts.manifest.json`](../browser.artifacts.manifest.json)
+and to LF-normalized hashes of the defining Noir sources.
+
+From the repository root, check the committed descriptor or regenerate it after
+a reviewed statement or artifact change:
+
+```bash
+python zk/tools/scoped_nullifier_descriptor.py check
+python zk/tools/scoped_nullifier_descriptor.py write
+python zk/tools/artifact_manifest.py verify-provenance
+```
+
+The descriptor and its generator are included in the circuit provenance source
+set, so an input, encoding, descriptor, or reviewed artifact change requires an
+explicitly reviewed update rather than silent normalization.
+
 ## Build
 
 For the full local build with the checked-in prover file:
 
 ```bash
-cd zk/noir/silent_witness
-nargo check
-nargo execute witness
-bb prove --scheme ultra_honk --oracle_hash keccak --bytecode_path ./target/silent_witness.json --witness_path ./target/witness.gz --output_path ./target --output_format bytes_and_fields
-bb write_vk --scheme ultra_honk --oracle_hash keccak --bytecode_path ./target/silent_witness.json --output_path ./target --output_format bytes_and_fields
-bb verify --scheme ultra_honk --oracle_hash keccak --vk_path ./target/vk --proof_path ./target/proof --public_inputs_path ./target/public_inputs
+python zk/tools/build_circuits.py build silent_witness --prove
 ```
 
 Current local proof status:
@@ -185,14 +357,50 @@ From PowerShell on Windows:
 .\zk\noir\scripts\build-silent-witness-wsl.ps1
 ```
 
-Generate proof artifacts for a specific video hash:
+Generate proof artifacts for a specific video hash (passing secrets as JSON on standard input so they do not appear in process listings):
 
+```powershell
+'{"credential_secret":"YOUR_FIELD_DECIMAL","nullifier_secret":"YOUR_FIELD_DECIMAL"}' | `
+  python zk/tools/build_circuits.py generate silent_witness `
+    --video-hash YOUR_32_BYTE_HEX `
+    --secrets-stdin
+```
+
+For local debugging only, CLI secret arguments (`--credential-secret`, `--nullifier-secret`, or positional secrets) remain available behind `--allow-cli-secrets` and emit a warning on `stderr`:
+
+```powershell
+python zk/tools/build_circuits.py generate silent_witness `
+  --video-hash YOUR_32_BYTE_HEX `
+  --allow-cli-secrets `
+  --credential-secret YOUR_FIELD_DECIMAL `
+  --nullifier-secret YOUR_FIELD_DECIMAL
+```
+or via the PowerShell wrapper:
 ```powershell
 .\zk\noir\scripts\generate-silent-witness-wsl.ps1 `
   -VideoHash YOUR_32_BYTE_HEX `
   -CredentialSecret YOUR_FIELD_DECIMAL `
-  -NullifierSecret YOUR_FIELD_DECIMAL
+  -NullifierSecret YOUR_FIELD_DECIMAL `
+  -VerifierScope 0 `
+  -Epoch 0
 ```
+The WSL wrapper forwards `-VerifierScope` and `-Epoch` explicitly (`--verifier-scope`, `--epoch`) to `build_circuits.py generate`, and resolves `nargo` and `bb` from `NARGO_BIN`/`BB_BIN`, `$HOME/.nargo/bin`, `$HOME/.bb`, or `PATH` (enforcing the versions pinned in `zk/toolchain.lock.json`).
+
+
+
+## Private proof-generation workspaces
+
+The `generate` command runs every request in a fresh, private temporary
+workspace. Circuit sources are copied into that workspace, so helper and
+prover `Prover.toml` inputs, Nargo witnesses, and Barretenberg intermediates
+never modify the checked-out circuit directories or collide with concurrent
+requests. The temporary workspace is removed after success or failure.
+
+Only the public proof and public-input artifacts are copied to the requested
+output directory (or the command's default generated-artifact directory).
+Treat output directories as durable public artifacts; do not place secrets or
+private witness material there. The private temporary workspace is not
+configurable and is always cleaned up by the generator.
 
 ## Browser Prover
 
@@ -214,6 +422,11 @@ node scripts/test-noir-client-prover.mjs
 
 Export proof artifacts as hex for Soroban tooling:
 
+```powershell
+python zk/tools/build_circuits.py prepare-soroban silent_witness
+python zk/tools/build_circuits.py export silent_witness
+```
+or via wrappers:
 ```powershell
 .\zk\noir\scripts\prepare-soroban-verifier-artifacts.ps1
 .\zk\noir\scripts\export-silent-witness-artifacts.ps1

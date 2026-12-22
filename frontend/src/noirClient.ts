@@ -1,7 +1,6 @@
 import { UltraHonkBackend } from '@aztec/bb.js'
 import { Noir } from '@noir-lang/noir_js'
 import type { CompiledCircuit } from '@noir-lang/types'
-import { encodeFieldToBytes32Hex, encodePublicInputs, EXPECTED_CIRCUIT_VERSION } from './verifierInputs'
 import { assertArtifactPair, assertProofOutput, CircuitInputError, prepareSilentWitnessInputs, PUBLIC_FRAMES } from './circuitInputSchema'
 import type { SilentWitnessInput } from './circuitInputSchema'
 import {
@@ -10,16 +9,14 @@ import {
   readBoundedCircuitArtifact,
 } from './proofWorkerMemory'
 
-const MAX_AGGREGATION_SIZE = 8
-const AGGREGATED_PUBLIC_INPUT_BYTES = 32 + (MAX_AGGREGATION_SIZE * 128)
-
 import {
-  checkAggregationBatchSize,
   encodeFieldToBytes32Hex,
   encodePublicInputs,
+  EXPECTED_CIRCUIT_VERSION,
   MAX_AGGREGATION_SIZE,
-  MIN_AGGREGATION_SIZE,
 } from './verifierInputs'
+
+const AGGREGATED_PUBLIC_INPUT_BYTES = 32 + (MAX_AGGREGATION_SIZE * 128)
 
 export type SilentWitnessProof = {
   credentialRoot: string
@@ -58,42 +55,7 @@ type LoadedCircuit = {
   rawBytes: number
 }
 
-let helperCircuitPromise: Promise<LoadedCircuit> | null = null
-let mainCircuitPromise: Promise<LoadedCircuit> | null = null
-let aggregatorCircuitPromise: Promise<LoadedCircuit> | null = null
-let aggregatorHelperCircuitPromise: Promise<LoadedCircuit> | null = null
-
-async function loadCircuit(path: string): Promise<CompiledCircuit> {
-  const response = await fetch(path, { cache: 'no-store' })
-  if (!response.ok) {
-    throw new Error(`Unable to load Noir circuit artifact: ${path}`)
-  }
-  return (await response.json()) as CompiledCircuit
-}
-
-async function loadHelperCircuit(): Promise<CompiledCircuit> {
-  helperCircuitPromise ??= loadCircuit('/noir/silent_witness_helper.json')
-  return helperCircuitPromise
-}
-
-async function loadMainCircuit(): Promise<CompiledCircuit> {
-  mainCircuitPromise ??= loadCircuit('/noir/silent_witness.json')
-  return mainCircuitPromise
-}
-
-async function loadAggregatorCircuit(): Promise<CompiledCircuit> {
-  aggregatorCircuitPromise ??= loadCircuit('/noir/silent_witness_aggregator.json')
-  return aggregatorCircuitPromise
-}
-
-async function loadAggregatorHelperCircuit(): Promise<CompiledCircuit> {
-  aggregatorHelperCircuitPromise ??= loadCircuit('/noir/silent_witness_aggregator_helper.json')
-  return aggregatorHelperCircuitPromise
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
+const circuitPromises = new Map<string, Promise<LoadedCircuit>>()
 
 /**
  * Generate a Silent Witness Noir/UltraHonk proof.
@@ -101,8 +63,16 @@ function bytesToHex(bytes: Uint8Array): string {
  * The published browser helper computes (credential_root, nullifier). Newer
  * helper artifacts may also return a domain_tag that binds the proof to the
  * protocol and network. The browser never fabricates a missing domain tag.
+ *
+ * @param threadCount – number of WASM threads to use. When `crossOriginIsolated`
+ *   is true the caller may pass `navigator.hardwareConcurrency`; otherwise pass 1
+ *   (single-threaded fallback). Defaults to 1.
  */
-export async function generateSilentWitnessProof(input: SilentWitnessInput): Promise<SilentWitnessProof> {
+export async function generateSilentWitnessProof(
+  input: SilentWitnessInput,
+  options?: { threadCount?: number },
+): Promise<SilentWitnessProof> {
+  const threadCount = options?.threadCount ?? 1
   const prepared = prepareSilentWitnessInputs(input)
   try {
     const [helperCircuit, mainCircuit] = await Promise.all([loadHelperCircuit(), loadMainCircuit()])
@@ -125,6 +95,8 @@ export async function generateSilentWitnessProof(input: SilentWitnessInput): Pro
       throw new CircuitInputError('invalid_proof_output')
     }
     const [credentialRoot, nullifier, domainTag] = returned as string[]
+    // Only the scoped_v2 frame exposes circuit_version as a public input (#584).
+    const circuitVersion = frame === 'scoped_v2' ? String(EXPECTED_CIRCUIT_VERSION) : null
     const { witness } = await new Noir(mainCircuit.circuit).execute({
       ...helperInputs,
       credential_root: credentialRoot,
@@ -135,7 +107,7 @@ export async function generateSilentWitnessProof(input: SilentWitnessInput): Pro
     const witnessBytes = byteLengthOfProofWorkerValue(witness)
     assertProofWorkerMemoryBudget({ artifactBytes, witnessBytes })
 
-    const backend = new UltraHonkBackend(mainCircuit.circuit.bytecode)
+    const backend = new UltraHonkBackend(mainCircuit.circuit.bytecode, { threads: threadCount })
     try {
       const proofData = await backend.generateProof(witness, { keccak: true })
       assertProofOutput(proofData.proof.length, proofData.publicInputs, {
@@ -275,36 +247,40 @@ export async function generateAggregatedProof({
   }
 }
 
-async function loadHelperCircuit() {
-  helperCircuitPromise ??= loadCircuit('/noir/silent_witness_helper.json')
-  return helperCircuitPromise
+function loadCachedCircuit(path: string): Promise<LoadedCircuit> {
+  const existing = circuitPromises.get(path)
+  if (existing) return existing
+  const promise = loadCircuit(path).catch((error) => {
+    if (circuitPromises.get(path) === promise) {
+      circuitPromises.delete(path)
+    }
+    throw error
+  })
+  circuitPromises.set(path, promise)
+  return promise
 }
 
-async function loadMainCircuit() {
-  mainCircuitPromise ??= loadCircuit('/noir/silent_witness.json')
-  return mainCircuitPromise
+function loadHelperCircuit(): Promise<LoadedCircuit> {
+  return loadCachedCircuit('/noir/silent_witness_helper.json')
 }
 
-async function loadAggregatorCircuit() {
-  aggregatorCircuitPromise ??= loadCircuit('/noir/silent_witness_aggregator.json')
-  return aggregatorCircuitPromise
+function loadMainCircuit(): Promise<LoadedCircuit> {
+  return loadCachedCircuit('/noir/silent_witness.json')
 }
 
-async function loadAggregatorHelperCircuit() {
-  aggregatorHelperCircuitPromise ??= loadCircuit('/noir/silent_witness_aggregator_helper.json')
-  return aggregatorHelperCircuitPromise
+function loadAggregatorCircuit(): Promise<LoadedCircuit> {
+  return loadCachedCircuit('/noir/silent_witness_aggregator.json')
 }
 
-async function loadCircuit(path: string) {
-  try {
-    const response = await fetch(path, { cache: 'no-store' })
-    if (!response.ok) throw new CircuitInputError('circuit_load_failed')
-    const { value, rawBytes } = await readBoundedCircuitArtifact<CompiledCircuit>(response, path)
-    return { circuit: value, rawBytes }
-  } catch (error) {
-    if (error instanceof CircuitInputError) throw error
-    throw new CircuitInputError('circuit_load_failed')
-  }
+function loadAggregatorHelperCircuit(): Promise<LoadedCircuit> {
+  return loadCachedCircuit('/noir/silent_witness_aggregator_helper.json')
+}
+
+async function loadCircuit(path: string): Promise<LoadedCircuit> {
+  const response = await fetch(path, { cache: 'no-store' })
+  if (!response.ok) throw new CircuitInputError('circuit_load_failed')
+  const { value, rawBytes } = await readBoundedCircuitArtifact<CompiledCircuit>(response, path)
+  return { circuit: value, rawBytes }
 }
 
 function bytesToHex(bytes: Uint8Array) {
@@ -315,26 +291,4 @@ async function sha256(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input)
   const hash = await crypto.subtle.digest('SHA-256', bytes)
   return bytesToHex(new Uint8Array(hash))
-}
-
-async function loadHelperCircuit() {
-  helperCircuitPromise ??= loadCircuit('/noir/silent_witness_helper.json')
-  return helperCircuitPromise
-}
-
-async function loadMainCircuit() {
-  mainCircuitPromise ??= loadCircuit('/noir/silent_witness.json')
-  return mainCircuitPromise
-}
-
-async function loadCircuit(path: string) {
-  const response = await fetch(path, { cache: 'no-store' })
-  if (!response.ok) {
-    throw new Error(`Unable to load Noir circuit artifact: ${path}`)
-  }
-  return (await response.json()) as CompiledCircuit
-}
-
-function bytesToHex(bytes: Uint8Array) {
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }

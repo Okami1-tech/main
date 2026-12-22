@@ -1,4 +1,3 @@
-
 import type { ProofManifest } from './manifest.js'
 import type { ChainProofRecord, TransactionVerification } from './stellar-lookup.js'
 

@@ -4,8 +4,9 @@
 extern crate std;
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, Address,
-    Bytes, BytesN, Env, IntoVal, InvokeError, Symbol, Val, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, crypto::Hash,
+    panic_with_error, xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, InvokeError, Symbol, Val,
+    Vec,
 };
 
 pub type SorobanVec<T> = Vec<T>;
@@ -17,7 +18,10 @@ pub mod verifier_inputs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod wasm_budget;
 
-use verifier_inputs::{RejectCode, PUBLIC_INPUTS_LEN, REVOCATION_PUBLIC_INPUTS_LEN};
+use verifier_inputs::{
+    RejectCode, PUBLIC_INPUTS_LEN, REVOCATION_PUBLIC_INPUTS_LEN, SILENT_WITNESS_PUBLIC_INPUTS_LEN,
+    SILENT_WITNESS_V2_PUBLIC_INPUTS_LEN,
+};
 
 /// Schema selectors accepted by [`HarpocratesRegistry::classify_public_inputs`].
 pub const SCHEMA_ID_SILENT_WITNESS: u32 = 1;
@@ -27,12 +31,79 @@ pub const SCHEMA_ID_REVOCATION_WITNESS: u32 = 2;
 /// enforce the appended circuit-version field without touching the v1 codec.
 pub const SCHEMA_ID_SILENT_WITNESS_V2: u32 = 3;
 
+/// Bounded compatibility entry for one accepted proof-statement schema.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofStatementSchemaDescriptor {
+    /// Numeric schema selector accepted by `classify_public_inputs`.
+    pub schema_id: u32,
+    /// Verifier-input codec version (`1` for `hpx-vi/1`, `2` for `hpx-vi/2`).
+    pub verifier_input_version: u32,
+    /// Circuit version associated with this schema.
+    pub circuit_version: u32,
+    /// Exact byte length of canonical public inputs for this schema.
+    pub public_inputs_len: u32,
+    /// Bitmask of critical fields supported by this schema.
+    pub supported_critical_fields: u32,
+}
+
+/// Bounded proof statement compatibility descriptor exposed by the registry.
+///
+/// Describes accepted schema selectors, verifier-input codec versions, active
+/// circuit-version bounds, proof-blob size bounds, and supported critical-field
+/// bitmasks. Unsupported critical fields always fail closed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofStatementCompatibilityDescriptor {
+    /// Format version of this compatibility descriptor.
+    pub descriptor_version: u32,
+    /// Lowest accepted verifier-input codec version (`hpx-vi/1` = 1).
+    pub min_verifier_input_version: u32,
+    /// Highest accepted verifier-input codec version (`hpx-vi/2` = 2).
+    pub max_verifier_input_version: u32,
+    /// Lowest circuit version currently accepted by the active verifier window.
+    pub min_circuit_version: u32,
+    /// Highest circuit version currently accepted by the active verifier window.
+    pub max_circuit_version: u32,
+    /// Minimum accepted proof-blob length in bytes.
+    pub min_proof_bytes: u32,
+    /// Maximum accepted proof-blob length in bytes.
+    pub max_proof_bytes: u32,
+    /// Union bitmask of all critical fields supported by this build.
+    pub supported_critical_fields: u32,
+    /// Always `true`: unknown or unsupported critical fields fail closed.
+    pub fail_closed_unknown_critical: bool,
+    /// Bounded, deterministic list of accepted proof-statement schemas.
+    pub schemas: Vec<ProofStatementSchemaDescriptor>,
+}
+
 /// Maximum Merkle depth for the `revocation_witness` circuit (#357).
 /// Must match `MAX_REVOCATION_WITNESS_DEPTH` in the Noir circuit and host tooling.
 /// Raising this value requires a new circuit version — do not change it silently.
-pub const MAX_REVOCATION_WITNESS_DEPTH: u32 = 3;
-/// Leaf capacity implied by [`MAX_REVOCATION_WITNESS_DEPTH`] (`2^depth` = 8).
-pub const MAX_REVOCATION_LEAVES: u32 = 8;
+pub const MAX_REVOCATION_WITNESS_DEPTH: u32 = 16;
+/// Leaf capacity implied by [`MAX_REVOCATION_WITNESS_DEPTH`] (`2^depth` = 65536).
+pub const MAX_REVOCATION_LEAVES: u32 = 65536;
+
+/// Maximum number of revocation roots retained in the ring buffer.
+pub const MAX_REVOCATION_ROOT_HISTORY: u32 = 4;
+
+/// Default grace window (in ledgers) during which recent previous revocation
+/// roots remain acceptable in `check_non_revocation` (approx. 10 minutes at 5s/ledger).
+pub const DEFAULT_REVOCATION_ROOT_GRACE_LEDGERS: u32 = 120;
+
+/// Maximum configurable grace window (in ledgers) for previous revocation roots
+/// (approx. 24 hours at 5s/ledger).
+pub const MAX_REVOCATION_ROOT_GRACE_LEDGERS: u32 = 17_280;
+
+/// A revocation root entry stored in the bounded history ring buffer.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevocationRootEntry {
+    /// Merkle root of the revocation tree.
+    pub root: BytesN<32>,
+    /// Ledger sequence at which this root was activated.
+    pub activation_ledger: u32,
+}
 
 const TIER_SILENT_WITNESS: u32 = 1;
 const TIER_CONSISTENT_SOURCE: u32 = 2;
@@ -43,12 +114,16 @@ const STATUS_REVOKED: u32 = 2;
 const STATUS_EXPIRED: u32 = 3;
 
 pub const DEFAULT_PROOF_TTL_SECS: u64 = 0;
+/// Maximum configurable proof lifetime (365 days).
+pub const MAX_PROOF_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 
 const STATUS_POLICY_ACTIVE: u32 = 1;
 const STATUS_POLICY_CANCELLED: u32 = 2;
 
 const MAX_SIGNERS: u32 = 16;
 const DEFAULT_APPROVAL_TTL_SECS: u64 = 86_400;
+
+pub const MAX_REVOKE_PROOFS_BATCH_SIZE: u32 = 20;
 
 // ---------------------------------------------------------------------------
 // Lineage graph bounds (#333)
@@ -106,6 +181,16 @@ const _: () = assert!(
 );
 
 // ---------------------------------------------------------------------------
+// Tier 2 Source Batch Commitments
+// ---------------------------------------------------------------------------
+pub const MAX_SOURCE_BATCH_COUNT: u32 = 1_048_576;
+pub const MIN_SOURCE_BATCH_COUNT: u32 = 1;
+pub const MAX_SOURCE_BATCH_PROOF_LEN: u32 = 32;
+
+pub const SOURCE_BATCH_LEAF_DOMAIN: u8 = 0x00;
+pub const SOURCE_BATCH_NODE_DOMAIN: u8 = 0x01;
+
+// ---------------------------------------------------------------------------
 // On-chain metadata envelope versioning (#317)
 // ---------------------------------------------------------------------------
 //
@@ -142,6 +227,60 @@ pub const MAX_EVIDENCE_METADATA_HASH_BYTES: u32 = 32;
 //   single query, protecting callers from unbounded iteration costs.
 pub const MAX_HISTORY_ENTRIES_PER_PROOF: u32 = 256;
 pub const MAX_HISTORY_LIMIT: u32 = 50;
+
+// ---------------------------------------------------------------------------
+// Institutional authority history bounds
+// ---------------------------------------------------------------------------
+//
+// The registry records an append-only history of institutional authority
+// transitions (admin proposals/transfers, issuer additions/revocations/rotations,
+// and guardian configuration).
+//
+// - MAX_AUTHORITY_HISTORY_PAGE bounds the maximum number of entries returned
+//   by a single paginated query, protecting callers from unbounded iteration costs.
+// - Sequential per-approver indexing avoids unbounded iteration through historical
+//   approvers, allowing direct O(limit) pagination for specific approvers.
+pub const MAX_AUTHORITY_HISTORY_PAGE: u32 = 50;
+
+pub const ROLE_ADMIN: u32 = 1;
+pub const ROLE_ISSUER: u32 = 2;
+pub const ROLE_GUARDIAN: u32 = 3;
+
+pub const TRANSITION_INITIALIZED: u32 = 1;
+pub const TRANSITION_PROPOSED: u32 = 2;
+pub const TRANSITION_CANCELLED: u32 = 3;
+pub const TRANSITION_ACCEPTED: u32 = 4;
+pub const TRANSITION_ADDED: u32 = 5;
+pub const TRANSITION_REVOKED: u32 = 6;
+pub const TRANSITION_ROTATED: u32 = 7;
+pub const TRANSITION_FINALIZED: u32 = 8;
+pub const TRANSITION_METADATA_UPDATED: u32 = 9;
+pub const TRANSITION_CONFLICT_REVOKED: u32 = 10;
+
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum InstitutionalRole {
+    Admin = 1,
+    Issuer = 2,
+    Guardian = 3,
+}
+
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum RoleTransition {
+    Initialized = 1,
+    Proposed = 2,
+    Cancelled = 3,
+    Accepted = 4,
+    Added = 5,
+    Revoked = 6,
+    Rotated = 7,
+    Finalized = 8,
+    MetadataUpdated = 9,
+    ConflictRevoked = 10,
+}
 
 // ---------------------------------------------------------------------------
 // Scoped emergency pause controls (#87)
@@ -342,6 +481,92 @@ pub struct VerifierState {
     pub rollback_window_end: u64,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RolePolicy {
+    pub timelock_min_delay_secs: u64,
+    pub verifier: Option<Address>,
+    pub guardian: Option<Address>,
+    pub paused_domains: u32,
+    pub schema_version: u32,
+}
+
+/// Aggregate snapshot of the registry's operational configuration (#721).
+///
+/// Combines the individual configuration getters and the currently paused
+/// registration domains bitmask into a single read-only response so clients
+/// can inspect the operational state in one simulation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryConfig {
+    pub proof_ttl: u64,
+    pub timelock_min_delay_secs: u64,
+    pub verifier: Option<Address>,
+    pub verifier_state: VerifierState,
+    pub guardian: Option<Address>,
+    pub schema_version: u32,
+    pub revocation_root: Option<BytesN<32>>,
+    pub paused_domains: u32,
+}
+
+/// Readiness report for revoking an institutional role (#1193).
+///
+/// Evaluates the standing, affected evidence authorization boundaries
+/// (delegations), and administrative governance dependencies (outstanding
+/// approvals, council proposals, rotation grace) before executing revocation.
+///
+/// Strictly read-only; preserves the approved revocation policy
+/// (single-admin or multi-party admin council).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleRevocationReadinessReport {
+    /// The account evaluated.
+    pub role: Address,
+    /// True if an issuer record exists for this address.
+    pub is_issuer: bool,
+    /// True if the address currently holds active issuer authority.
+    pub is_active_issuer: bool,
+    /// True if the address is an active member of the admin council.
+    pub is_council_member: bool,
+    /// True if the address is the current registry administrator.
+    pub is_admin: bool,
+    /// Number of delegations granted by this role that will become inactive.
+    pub delegations_affected: u32,
+    /// Number of active/unexpired council proposals approved by this address.
+    pub outstanding_approvals: u32,
+    /// Number of pending unexecuted revocation proposals targeting this role.
+    pub pending_revocation_proposals: u32,
+    /// Highest approval count among pending revocation council proposals targeting this role.
+    pub revocation_proposal_approvals: u32,
+    /// True if this issuer currently has an unexpired rotation grace window.
+    pub has_active_rotation_grace: bool,
+    /// True if multi-party admin council governance is currently effective.
+    pub council_governance_active: bool,
+    /// True if all prerequisites under the approved revocation policy are satisfied.
+    pub revocation_ready: bool,
+}
+
+impl RoleRevocationReadinessReport {
+    pub fn role_address(&self) -> &Address {
+        &self.role
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.revocation_ready
+    }
+}
+
+/// Current registry input and metadata limits.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryLimits {
+    pub silent_witness_v1_inputs_len: u32,
+    pub silent_witness_v2_inputs_len: u32,
+    pub revocation_inputs_len: u32,
+    pub evidence_metadata_hash_bytes: u32,
+    pub schema_version: u32,
+}
+
 /// A verifier's declared circuit-version window (#343).
 ///
 /// Immutable record of what the active verifier was told it may check, plus
@@ -417,11 +642,10 @@ impl VerifierContext {
 
     pub fn has_nullifier(&self, env: &Env, nullifier: &BytesN<32>) -> bool {
         if let Some(ref verifier) = self.verifier {
-            if env
-                .storage()
-                .persistent()
-                .has(&DataKey::VerifierNullifier(verifier.clone(), nullifier.clone()))
-            {
+            if env.storage().persistent().has(&DataKey::VerifierNullifier(
+                verifier.clone(),
+                nullifier.clone(),
+            )) {
                 return true;
             }
         }
@@ -445,6 +669,27 @@ pub enum ProposalAction {
     RevokeCredentialRoot = 4,
     ExpireCredentialRoot = 5,
     UpgradeWasm = 6,
+    /// Lower (or set) the timelock minimum delay through the timelock itself (#1762).
+    SetTimelockMinDelay = 7,
+}
+
+impl ProposalAction {
+    /// Convert a raw u32 into a `ProposalAction` that may be proposed through
+    /// the timelock. This is the single list of proposable actions.
+    ///
+    /// `ExpireCredentialRoot` (5) is deliberately absent: it is not accepted
+    /// by `propose_timelocked_action`. Every other value returns `None`.
+    pub fn proposable_from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(ProposalAction::SetVerifier),
+            2 => Some(ProposalAction::RevokeIssuer),
+            3 => Some(ProposalAction::SetProofTtl),
+            4 => Some(ProposalAction::RevokeCredentialRoot),
+            6 => Some(ProposalAction::UpgradeWasm),
+            7 => Some(ProposalAction::SetTimelockMinDelay),
+            _ => None,
+        }
+    }
 }
 
 pub const DEFAULT_SCOPE_EPOCH: u64 = 0;
@@ -475,7 +720,31 @@ pub const MAX_TIMELOCK_PROPOSALS_PAGE: u32 = 25;
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TimelockProposalPage {
-    pub proposals: SorobanVec<TimelockProposal>,
+    pub proposals: Vec<TimelockProposal>,
+    /// Cursor for the next page (`Some(next_cursor)`), or `None` if end reached.
+    pub next_cursor: Option<u32>,
+}
+
+/// Maximum number of credential roots a single `list_credential_roots` page may return (#731).
+pub const MAX_CREDENTIAL_ROOTS_PAGE: u32 = 25;
+/// Maximum number of credential roots backfilled in a single `upgrade_storage` call (#731).
+pub const MAX_ROOTS_BACKFILL_BATCH: u32 = 25;
+/// Total credential roots that may wait in the backfill queue (#1758).
+pub const MAX_ROOTS_BACKFILL_QUEUE: u32 = 250;
+
+/// An entry in a `CredentialRootPage` (#731).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CredentialRootEntry {
+    pub root_hash: BytesN<32>,
+    pub status: u32,
+}
+
+/// Paginated result from `list_credential_roots` (#731).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CredentialRootPage {
+    pub roots: Vec<CredentialRootEntry>,
     /// Cursor for the next page (`Some(next_cursor)`), or `None` if end reached.
     pub next_cursor: Option<u32>,
 }
@@ -538,6 +807,16 @@ pub enum ProofVerificationStatus {
     Revoked,
     Expired,
     NotFound,
+}
+
+/// Additive status view; a missing effective ledger never implies validity.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofStatusDetails {
+    pub status: ProofVerificationStatus,
+    /// First revocation ledger sequence, not the current query ledger or a
+    /// timestamp. `None` for other statuses and legacy revocations.
+    pub revoked_effective_ledger: Option<u32>,
 }
 
 /// Comprehensive proof assurance view combining status, tier, timestamp assurance,
@@ -643,6 +922,57 @@ pub struct ProofRecord {
     pub batch_size: u32,
 }
 
+/// Tier 2 source batch root record.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchRecord {
+    pub root: BytesN<32>,
+    pub source: Address,
+    pub count: u32,
+    pub metadata_hash: BytesN<32>,
+    pub created_at: u64,
+}
+
+pub type SourceBatchRecord = BatchRecord;
+
+/// Evaluation stage represented by a [`StatementPreflightResult`].
+///
+/// Preflight evaluates canonical public-field framing and current on-chain
+/// registry policy only; it never runs cryptographic proof verification or
+/// account signature authorization, and never mutates contract storage.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum PreflightStage {
+    /// Public field structure and active registry policy evaluated; cryptographic
+    /// proof or signature verification has NOT executed.
+    StructureAndPolicyOnly = 1,
+}
+
+/// Read-only verdict returned by [`HarpocratesRegistry::preflight_statement`]
+/// and [`HarpocratesRegistry::preflight_tier_statement`] (#1199).
+///
+/// Explicitly separates structural/policy preflight acceptance from
+/// cryptographic proof or signature verification:
+/// - `cryptographically_verified` is always `false`
+/// - `proof_stored` is always `false`
+/// - `requires_crypto_verify` is always `true`
+/// - `stage` is always [`PreflightStage::StructureAndPolicyOnly`]
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatementPreflightResult {
+    pub preflight_accepted: bool,
+    pub cryptographically_verified: bool,
+    pub proof_stored: bool,
+    pub requires_crypto_verify: bool,
+    pub stage: PreflightStage,
+    pub registry_error_code: u32,
+    pub codec_reject_code: u32,
+    pub tier: u32,
+    pub circuit_version: u32,
+    pub envelope_version: u32,
+}
+
 /// Versioned on-chain metadata envelope binding (#317).
 ///
 /// Stores only `(version, metadata_hash)` commitments — never raw envelope
@@ -688,6 +1018,33 @@ pub struct IssuerRotationRecord {
     pub grace_expires_at: u64,
     /// Resolved window length (the protocol default when the caller passed 0).
     pub grace_secs: u64,
+}
+
+/// Admin-set registration quota for one key, measured in ledger-time window
+/// buckets (#806). Absence of a record means unlimited, so deployments that
+/// never call `set_issuer_quota` behave exactly as before.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IssuerQuotaRecord {
+    /// Registrations allowed per key per window bucket. Never zero while the
+    /// record exists; zero clears the quota.
+    pub max_registrations: u32,
+    /// Window-bucket width in seconds. Bucket index is `timestamp /
+    /// window_secs`, so a rollover into the next bucket resets the count.
+    pub window_secs: u64,
+}
+
+/// One small usage record per keyed address: the current ledger-time window
+/// bucket and how many registrations have been charged inside it (#806).
+/// A stored `bucket` behind the current one is treated as empty, so counts
+/// need no explicit reset and the storage stays a single compact record.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IssuerQuotaUsage {
+    /// `ledger timestamp / window_secs` at the time of the last charge.
+    pub bucket: u64,
+    /// Registrations charged inside `bucket`.
+    pub count: u32,
 }
 
 #[contracttype]
@@ -738,6 +1095,36 @@ pub struct ProofHistoryEntry {
     pub timestamp: u64,
     pub actor: Option<Address>,
     pub reason_code: u32,
+}
+
+/// An entry in the institutional authority transition history.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorityHistoryEntry {
+    /// Global 1-based sequential reference.
+    pub reference: u32,
+    /// Ledger timestamp when the transition was committed.
+    pub ledger_timestamp: u64,
+    /// The principal holding or transitioning the role.
+    pub approver: Address,
+    /// Institutional role code (`ROLE_*`).
+    pub role: u32,
+    /// Role transition code (`TRANSITION_*`).
+    pub transition: u32,
+    /// Authorizing actor address, if applicable.
+    pub actor: Option<Address>,
+    /// Associated metadata commitment (e.g. issuer metadata hash), if any.
+    pub metadata_hash: Option<BytesN<32>>,
+}
+
+/// Paginated result of institutional authority transition entries.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorityHistoryPage {
+    pub entries: Vec<AuthorityHistoryEntry>,
+    pub next_offset: u32,
+    pub next_cursor: Option<u32>,
+    pub total: u32,
 }
 
 #[contractevent(topics = ["proof", "reg"])]
@@ -792,11 +1179,31 @@ pub struct BatchProofRegistered {
     pub status: u32,
 }
 
+#[contractevent(topics = ["batch", "root"])]
+pub struct SourceBatchRootRegistered {
+    #[topic]
+    pub root: BytesN<32>,
+    #[topic]
+    pub source: Address,
+    pub count: u32,
+    pub metadata_hash: BytesN<32>,
+    pub registered_at: u64,
+}
+
 #[contractevent(topics = ["proof", "revoke"])]
 pub struct ProofRevoked {
     #[topic]
     pub proof_id: BytesN<32>,
     pub status: u32,
+}
+
+/// Emitted after an explicit, successful administrative proof expiry.
+#[contractevent(topics = ["proof", "expire"])]
+pub struct ProofExpired {
+    #[topic]
+    pub proof_id: BytesN<32>,
+    pub reason_code: u32,
+    pub admin: Address,
 }
 
 #[contractevent(topics = ["issuer", "add"])]
@@ -841,6 +1248,19 @@ pub struct IssuerRotationGraceExpired {
     pub issuer: Address,
     pub replacement_issuer: Address,
     pub grace_expires_at: u64,
+}
+
+/// Emitted when the admin sets or clears one key's registration quota (#806).
+/// A `max_registrations` (or `window_secs`) of zero publishes the clear, so an
+/// indexer can tell "unlimited" from "no configuration ever" by the event log.
+#[contractevent(topics = ["quota", "set"])]
+pub struct IssuerQuotaSet {
+    #[topic]
+    pub issuer: Address,
+    pub max_registrations: u32,
+    pub window_secs: u64,
+    #[topic]
+    pub set_by: Address,
 }
 
 #[contractevent(topics = ["verif", "set"])]
@@ -1129,6 +1549,10 @@ pub struct DisputeSuperseded {
 // Signed receipt digest commitment (#337)
 // ---------------------------------------------------------------------------
 
+pub const RECEIPT_ATTEST_DOMAIN: [u8; 29] = *b"harpocrates:receipt-digest:v1";
+pub const RECEIPT_ATTEST_PREIMAGE_LEN: u32 = 129;
+pub const MAX_RECEIPT_SIGNERS: u32 = 8;
+
 /// Admin-managed receipt-signing key record. `public_key` is a SEC-1
 /// encoded uncompressed P-256 point (`0x04 || X || Y`); public keys are not
 /// secrets, and no private key material is ever stored.
@@ -1217,6 +1641,12 @@ pub struct SchemaDeprecated {
     pub schema_hash: BytesN<32>,
 }
 
+#[contractevent(topics = ["schema", "reactivate"])]
+pub struct SchemaReactivated {
+    #[topic]
+    pub schema_hash: BytesN<32>,
+}
+
 #[contractevent(topics = ["seldisc", "verify"])]
 pub struct SelectiveDisclosureVerified {
     #[topic]
@@ -1281,6 +1711,9 @@ pub const DOMAIN_NETWORK_FIELD: [u8; 32] = [
 /// Expected length of v1 public inputs (5 × 32 = 160 bytes, including domain_tag).
 const SILENT_WITNESS_V1_INPUT_LEN: u32 = 160;
 
+/// Expected length of v1 browser public inputs (4 × 32 = 128 bytes, shipped in frontend/public/noir/silent_witness.json).
+const SILENT_WITNESS_BROWSER_V1_INPUT_LEN: u32 = 128;
+
 /// Length of the superseded bare v2 scoped frame (7 x 32 = 224 bytes, including
 /// domain_tag). It commits no circuit version, so a verifier could only *infer*
 /// one from the length. `register_anonymous_verified` rejects it outright with
@@ -1311,6 +1744,16 @@ const CIRCUIT_VERSION_TRAILER_OFFSET: usize =
 pub struct RevocationRootSet {
     #[topic]
     pub revocation_root: BytesN<32>,
+}
+
+#[contractevent(topics = ["revroot", "grace"])]
+pub struct RevocationRootGraceWindowSet {
+    pub previous_grace_ledgers: u32,
+    pub new_grace_ledgers: u32,
+    #[topic]
+    pub set: Symbol,
+    #[topic]
+    pub set_by: Address,
 }
 
 #[contractevent(topics = ["nonrev", "check"])]
@@ -1433,6 +1876,118 @@ pub struct TimelockMinDelaySet {
     pub set_by: Address,
 }
 
+// ---------------------------------------------------------------------------
+// Admin Council events and types
+// ---------------------------------------------------------------------------
+
+#[contractevent(topics = ["council", "set"])]
+pub struct AdminCouncilSet {
+    pub threshold: u32,
+    pub member_count: u32,
+    pub effective_at: u64,
+}
+
+#[contractevent(topics = ["council", "cancel_set"])]
+pub struct AdminCouncilCancelled {
+    #[topic]
+    pub admin: Address,
+    pub cancelled_at: u64,
+}
+
+#[contractevent(topics = ["council", "propose"])]
+pub struct CouncilProposalCreated {
+    #[topic]
+    pub proposal_id: u32,
+    pub action: u32,
+    #[topic]
+    pub proposer: Address,
+    pub target: Address,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[contractevent(topics = ["council", "approve"])]
+pub struct CouncilProposalApproved {
+    #[topic]
+    pub proposal_id: u32,
+    #[topic]
+    pub member: Address,
+    pub approval_count: u32,
+    pub threshold: u32,
+}
+
+#[contractevent(topics = ["council", "exec"])]
+pub struct CouncilProposalExecuted {
+    #[topic]
+    pub proposal_id: u32,
+    pub action: u32,
+    #[topic]
+    pub executed_by: Address,
+    pub executed_at: u64,
+}
+
+#[contractevent(topics = ["council", "cancel"])]
+pub struct CouncilProposalCancelled {
+    #[topic]
+    pub proposal_id: u32,
+    #[topic]
+    pub cancelled_by: Address,
+    pub cancelled_at: u64,
+    pub reason_code: CouncilCancellationReason,
+}
+
+/// Bounded, privacy-safe reasons for cancelling an admin council proposal.
+/// Numeric values are stable on-chain; do not renumber.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum CouncilCancellationReason {
+    /// Indicates that no reason was supplied; the compatibility entrypoint uses it.
+    LegacyUnspecified = 0,
+    Superseded = 1,
+    InvalidAction = 2,
+    SecurityConcern = 3,
+    NoLongerNeeded = 4,
+    Other = 5,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum CouncilAction {
+    SetVerifier = 1,
+    RevokeIssuer = 2,
+    UpgradeStorage = 3,
+    SetRevocationRoot = 4,
+    ScheduleVerifierRotation = 5,
+    ActivateVerifierRotation = 6,
+    RollbackVerifierRotation = 7,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminCouncil {
+    pub members: Vec<Address>,
+    pub threshold: u32,
+    pub created_at: u64,
+    pub effective_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CouncilProposal {
+    pub id: u32,
+    pub action: u32,
+    pub proposer: Address,
+    pub target: Address,
+    pub payload: BytesN<32>,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub approvals: Vec<Address>,
+    pub executed: bool,
+    pub cancelled: bool,
+}
+
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -1525,19 +2080,101 @@ pub struct VerifierEntry {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifierPage {
-    pub entries: SorobanVec<VerifierEntry>,
+    pub entries: Vec<VerifierEntry>,
     pub next_cursor: Option<u32>,
     pub total_populated: u32,
 }
 
+#[contractevent(topics = ["ttl", "maintain"])]
+pub struct TTLMaintained {
+    pub count: u32,
+}
+
+#[contractevent(topics = ["ttl", "instance"])]
+pub struct InstanceTTLMaintained;
+
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealPolicy {
+    pub version: u32,
+    pub required_approvals: u32,
+    pub max_signers: u32,
+    pub approval_ttl: u64,
+    pub expires_at: u64,
+    pub status: u32,
+    pub created_at: u64,
+    pub signers: Vec<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealApproval {
+    pub proof_id: BytesN<32>,
+    pub video_hash: BytesN<32>,
+    pub metadata_hash: BytesN<32>,
+    pub signer: Address,
+    pub policy_version: u32,
+    pub approved_at: u64,
+    pub expires_at: u64,
+}
+
+#[contractevent(topics = ["seal_pol", "create"])]
+pub struct SealPolicyCreated {
+    #[topic]
+    pub version: u32,
+    pub required_approvals: u32,
+    pub max_signers: u32,
+    pub approval_ttl: u64,
+    pub expires_at: u64,
+}
+
+#[contractevent(topics = ["seal_pol", "cancel"])]
+pub struct SealPolicyCancelledEvent {
+    #[topic]
+    pub version: u32,
+}
+
+#[contractevent(topics = ["seal", "approve"])]
+pub struct SealApprovalRecorded {
+    #[topic]
+    pub proof_id: BytesN<32>,
+    #[topic]
+    pub signer: Address,
+    pub policy_version: u32,
+    pub expires_at: u64,
+}
+
+#[contractevent(topics = ["seal", "finalize"])]
+pub struct SealFinalized {
+    #[topic]
+    pub proof_id: BytesN<32>,
+    pub policy_version: u32,
+    pub approval_count: u32,
+}
+
+#[contracttype]
+#[derive(Clone)]
 pub enum DataKey {
     Admin,
     Proof(BytesN<32>),
+    /// First effective revocation ledger; retain/restore with the proof row.
+    ProofRevocationLedger(BytesN<32>),
     Video(BytesN<32>),
     Nullifier(BytesN<32>),
     CredentialRoot(BytesN<32>),
     CredentialRootV2(BytesN<32>),
+    /// Sequential counter for credential root index (#731).
+    CredentialRootSeq,
+    /// Credential root index entry by sequential ID (1-based) (#731).
+    CredentialRootIndex(u32),
+    /// Tracking index presence by root hash for idempotency (#731).
+    CredentialRootIndexed(BytesN<32>),
+    /// Staged credential roots for backfill during upgrade_storage (#731).
+    CredentialRootsBackfillQueue,
+    /// Cursor for backfill during upgrade_storage (#731).
+    CredentialRootsBackfillCursor,
+    /// Alias for backfill queue compatibility (#731).
+    CredentialRootsBackfill,
     Issuer(Address),
     /// Rotation grace record for an issuer key that has rotated out (#323).
     IssuerRotation(Address),
@@ -1548,10 +2185,20 @@ pub enum DataKey {
     /// Pause record for a single registration domain bit (#87).
     Pause(u32),
     PendingAdmin,
+    /// Optional expiry timestamp (Unix seconds) for `PendingAdmin`.
+    PendingAdminExpiry,
     /// Merkle root of the credential-revocation tree (set by admin).
     RevocationRoot,
+    /// Bounded ring buffer of recent revocation roots (#880).
+    RevocationRoots,
+    /// Grace window in ledgers for previous revocation roots (#880).
+    RevocationRootGraceWindow,
     ProofHistorySeq(BytesN<32>),
     ProofHistoryEntry(BytesN<32>, u32),
+    AuthorityHistorySeq,
+    AuthorityHistoryEntry(u32),
+    ApproverAuthorityHistorySeq(Address),
+    ApproverAuthorityHistoryEntry(Address, u32),
     /// Scoped, expiring delegation from a grantor to a delegate (#192).
     Delegation(Address, Address),
     /// Count of distinct delegate addresses held by a grantor (#192).
@@ -1570,12 +2217,24 @@ pub enum DataKey {
     ProposalSeq,
     /// Timelock proposal by sequential ID (#86).
     Proposal(u32),
+    /// Intent digest for a council proposal (#1184).
+    CouncilIntent(u32),
+    /// Intent digest for a timelock proposal (#1184).
+    TimelockIntent(u32),
     /// Minimum timelock delay in seconds (#86).
     TimelockMinDelay,
+    /// Optional multi-party admin council record.
+    AdminCouncil,
+    /// Sequential counter for council proposal IDs.
+    CouncilProposalSeq,
+    /// Council proposal by sequential ID.
+    CouncilProposal(u32),
     /// Schema definition by schema hash.
     Schema(BytesN<32>),
     /// Verifiable derivative lineage record keyed by output digest.
     Lineage(BytesN<32>),
+    /// Out-degree budget counter for a lineage parent (#333).
+    LineageChildCount(BytesN<32>),
     /// Independent timestamp claim keyed by proof_id (#339).
     TimestampClaim(BytesN<32>),
     /// Count of indexed children for a parent proof/digest (#335).
@@ -1601,6 +2260,34 @@ pub enum DataKey {
     ProofDisputeSeq(BytesN<32>),
     /// Dispute ID at 1-based sequence for a proof_id (#dispute).
     ProofDispute(BytesN<32>, u32),
+    /// Tier 2 source batch root record keyed by Merkle root.
+    SourceBatch(BytesN<32>),
+    /// Admin-managed registration quota for an issuer/source key (#806).
+    IssuerQuota(Address),
+    /// Windowed usage record for an issuer/source key (#806).
+    IssuerQuotaUsage(Address),
+    /// Receipt-signing public key allowlist entry (#337).
+    ReceiptSigner(BytesN<65>),
+    /// Count of currently active receipt-signing keys (#337).
+    ReceiptSignerCount,
+    /// Immutable commitment to a signed verification receipt (#337).
+    ReceiptCommitment(BytesN<32>),
+    /// Sequential counter for threshold seal policies (#124).
+    SealPolicySeq,
+    /// Active threshold seal policy version (#124).
+    ActiveSealPolicyVersion,
+    /// Threshold seal policy record by version (#124).
+    SealPolicy(u32),
+    /// Approval record for `(proof_id, signer)` (#124).
+    SealApproval(BytesN<32>, Address),
+    /// Finalized threshold signer set for a proof (#124).
+    SealSigners(BytesN<32>),
+    /// Tracks whether explicit `finalize_seal` has completed for a proof (#124).
+    SealExplicitFinalized(BytesN<32>),
+    /// Active authority/role configuration revision.
+    RoleRevision,
+    /// Pending admin transition queued revision.
+    PendingAdminRevision,
 }
 
 #[contracterror]
@@ -1620,10 +2307,7 @@ pub enum RegistryError {
     UnknownCredentialRoot = 11,
     RevokedCredentialRoot = 12,
     HistorySaturated = 13,
-    /// The scoped-nullifier proof carries an epoch that does not match the
-    /// current on-chain epoch for its scope. Replaces the unused
-    /// `InvalidHistoryAction` slot so the wire code does not change.
-    StaleEpoch = 14,
+    InvalidHistoryAction = 14,
     InvalidReasonCode = 15,
     HistoryLimitExceeded = 16,
     AlreadyExpired = 17,
@@ -1674,12 +2358,6 @@ pub enum RegistryError {
     UnknownSchema = 50,
     InactiveSchema = 51,
     SchemaVersionMismatch = 52,
-    /// The cursor supplied to `list_verifiers` is out of range or malformed.
-    /// Returns a stable, privacy-safe failure that does not reveal set size.
-    InvalidCursor = 53,
-    /// The `limit` supplied to `list_verifiers` exceeds `MAX_VERIFIER_LIST_LIMIT`.
-    ListLimitExceeded = 54,
-    // --- Restored feature errors (append-only; never renumber existing) ---
     /// A scoped-nullifier proof was generated for a stale scope epoch.
     StaleEpoch = 53,
     /// Batch aggregation was requested with zero or too many elements.
@@ -1688,9 +2366,8 @@ pub enum RegistryError {
     BatchCredentialRootMismatch = 55,
     /// The batch element count did not match the supplied video-hash list.
     BatchCountMismatch = 56,
-    /// A lineage parent proof/lineage record was not found.
+    /// A lineage parent proof/lineage record was not found or repeated.
     InvalidLineage = 57,
-    ExpiredCredentialRoot = 58,
     /// A lineage edge would introduce a cycle.
     LineageCycle = 58,
     /// The requested lineage depth exceeds `MAX_LINEAGE_DEPTH`.
@@ -1711,6 +2388,14 @@ pub enum RegistryError {
     ReporterOnCooldown = 66,
     /// The dispute is not in the state this transition requires.
     InvalidDisputeTransition = 67,
+    /// Metadata envelope version is zero or above `METADATA_ENVELOPE_VERSION_MAX` (#317).
+    UnsupportedMetadataEnvelopeVersion = 68,
+    /// Metadata envelope hash is zero / malformed (#317).
+    InvalidMetadataEnvelope = 69,
+    /// No metadata envelope (and no proof) for the requested id (#317).
+    MetadataEnvelopeNotFound = 70,
+    /// Bound envelope hash does not match the proof's `metadata_hash` (#317).
+    MetadataEnvelopeHashMismatch = 71,
     /// Timestamp claim is malformed, far-future, or missing required digest (#339).
     InvalidTimestampClaim = 72,
     /// No timestamp claim exists for the requested proof (#339).
@@ -1729,14 +2414,10 @@ pub enum RegistryError {
     LineageChildrenLimitExceeded = 79,
     /// Parent already holds MAX_LINEAGE_CHILDREN_PER_PARENT children (#335).
     LineageChildrenSaturated = 80,
-    /// Metadata envelope version is zero or above `METADATA_ENVELOPE_VERSION_MAX` (#317).
-    UnsupportedMetadataEnvelopeVersion = 68,
-    /// Metadata envelope hash is zero / malformed (#317).
-    InvalidMetadataEnvelope = 69,
-    /// No metadata envelope (and no proof) for the requested id (#317).
-    MetadataEnvelopeNotFound = 70,
-    /// Bound envelope hash does not match the proof's `metadata_hash` (#317).
-    MetadataEnvelopeHashMismatch = 71,
+    /// Stored intent digest does not match the proposal's parameters (#1184).
+    IntentDigestMismatch = 113,
+    /// Proposal has no stored intent digest; refuse to execute (fail-closed) (#1184).
+    MissingIntentDigest = 114,
     /// Proof declares a circuit version outside the active verifier's window (#343).
     UnsupportedCircuitVersion = 81,
     /// Requested circuit-version window is empty or outside the wasm range (#343).
@@ -1757,6 +2438,93 @@ pub enum RegistryError {
     CircuitVersionMismatch = 87,
     /// The reporter reached `MAX_OPEN_DISPUTES_PER_REPORTER`.
     ReporterDisputesSaturated = 88,
+    /// The action requires admin council threshold approvals.
+    InsufficientApprovals = 89,
+    /// The pagination cursor is out of range, malformed, or bound to a different query scope.
+    InvalidCursor = 90,
+    /// The `limit` supplied to a paginated list method is zero or exceeds its maximum page cap.
+    ListLimitExceeded = 91,
+    /// The credential root has expired and can no longer anchor new proofs.
+    ExpiredCredentialRoot = 92,
+    /// Admin and active issuer roles are mutually exclusive for the same address, or a
+    /// role transition conflicts with one already queued for the same authority revision
+    /// or with a stale expected authority revision.
+    RoleConflict = 93,
+    /// The Tier 2 source batch Merkle inclusion proof failed validation.
+    InvalidInclusionProof = 94,
+    /// The key reached `max_registrations` in the current ledger-time window bucket (#806).
+    IssuerQuotaExhausted = 95,
+    /// The caller-supplied lineage depth does not match the depth derived from its parents (#333).
+    LineageDepthMismatch = 96,
+    /// A lineage parent already reached its `MAX_LINEAGE_FANOUT` derivative out-degree cap (#333).
+    LineageFanOutSaturated = 97,
+    /// No proof exists for the requested receipt commitment (#337).
+    ReceiptProofNotFound = 98,
+    /// A receipt digest cannot be committed for a revoked or expired proof (#337).
+    ReceiptProofNotActive = 99,
+    /// A different receipt digest is already committed for this proof (#337).
+    ReceiptAlreadyCommitted = 100,
+    /// The receipt digest is all-zero or structurally invalid (#337).
+    InvalidReceiptDigest = 101,
+    /// The receipt-signing public key is not registered in the allowlist (#337).
+    UnknownReceiptSigner = 102,
+    /// The receipt-signing public key has been revoked (#337).
+    RevokedReceiptSigner = 103,
+    /// The registry reached `MAX_RECEIPT_SIGNERS` active receipt-signing keys (#337).
+    ReceiptSignersSaturated = 104,
+    /// `reactivate_schema` was called on a schema that is already active.
+    SchemaAlreadyActive = 105,
+    /// No active threshold seal policy is configured (#124).
+    NoActiveSealPolicy = 106,
+    /// The referenced threshold seal policy is cancelled, expired, or absent (#124).
+    SealPolicyCancelled = 107,
+    /// The caller is not in the threshold seal policy signer set (#124).
+    UnknownPolicySigner = 108,
+    /// Valid unexpired seal approvals do not meet the required threshold (#124).
+    SealThresholdNotMet = 109,
+    /// `required_approvals` is zero or exceeds `max_signers` (#124).
+    InvalidSealThreshold = 110,
+    /// `max_signers` or the signer set exceeds the configured limit (#124).
+    SealSignerSetTooLarge = 111,
+    /// The threshold seal for this proof has already been finalized (#124).
+    SealAlreadyFinalized = 112,
+    /// Role invitation expiry duration was zero, above `MAX_ROLE_INVITATION_TTL_SECS`, or overflowed.
+    InvalidRoleInvitationExpiry = 115,
+    /// The pending role invitation has expired and can no longer be accepted.
+    RoleInvitationExpired = 116,
+    /// The `schema_hash` is already registered.
+    DuplicateSchema = 117,
+    /// Schema registration supplied version 0 or an attribute count outside `1..=16`.
+    InvalidSchemaParameters = 118,
+    /// A revoked proof cannot transition to expired.
+    ProofAlreadyRevoked = 119,
+    /// `set_timelock_min_delay_secs` was asked to lower the delay; use a timelocked proposal.
+    TimelockDecreaseRequiresProposal = 120,
+    /// Proof TTL is zero or exceeds MAX_PROOF_TTL_SECS.
+    InvalidProofTtl = 121,
+}
+
+/// Maximum TTL for an expiring admin role invitation (30 days).
+pub const MAX_ROLE_INVITATION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Lifecycle state of a pending role invitation.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoleInvitationStatus {
+    Nonexistent,
+    Active,
+    Expired,
+}
+
+/// Read-only view of the current admin role invitation and its expiry.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleInvitationView {
+    pub status: RoleInvitationStatus,
+    pub pending_admin: Option<Address>,
+    /// Unix timestamp in seconds when the invitation expires, or `0` when
+    /// nonexistent or created without an expiry window.
+    pub expires_at: u64,
 }
 
 #[contract]
@@ -1764,6 +2532,44 @@ pub struct HarpocratesRegistry;
 
 #[contractimpl]
 impl HarpocratesRegistry {
+    pub fn get_registry_limits(_env: Env) -> RegistryLimits {
+        RegistryLimits {
+            silent_witness_v1_inputs_len: SILENT_WITNESS_PUBLIC_INPUTS_LEN as u32,
+            silent_witness_v2_inputs_len: SILENT_WITNESS_V2_PUBLIC_INPUTS_LEN as u32,
+            revocation_inputs_len: REVOCATION_PUBLIC_INPUTS_LEN as u32,
+            evidence_metadata_hash_bytes: MAX_EVIDENCE_METADATA_HASH_BYTES,
+            schema_version: METADATA_ENVELOPE_VERSION_MAX,
+        }
+    }
+
+    pub fn get_role_policy_digest(env: Env) -> BytesN<32> {
+        let now = env.ledger().timestamp();
+        let mut paused_domains = 0u32;
+        for bit in PAUSE_DOMAIN_SINGLE_BITS {
+            if domain_is_paused(&env, bit, now) {
+                paused_domains |= bit;
+            }
+        }
+
+        let storage = env.storage().persistent();
+        let policy = RolePolicy {
+            timelock_min_delay_secs: storage
+                .get::<_, u64>(&DataKey::TimelockMinDelay)
+                .unwrap_or(DEFAULT_TIMELOCK_MIN_DELAY_SECS),
+            verifier: storage.get::<_, Address>(&DataKey::Verifier),
+            guardian: storage.get::<_, Address>(&DataKey::Guardian),
+            paused_domains,
+            schema_version: storage
+                .get::<_, u32>(&DataKey::SchemaVersion)
+                .unwrap_or(SchemaVersion::V1 as u32),
+        };
+
+        let mut bytes = Bytes::new(&env);
+        bytes.push_back(0x01); // Version 1
+        bytes.append(&policy.to_xdr(&env));
+        env.crypto().sha256(&bytes).into()
+    }
+
     pub fn init(env: Env, admin: Address) {
         if env.storage().persistent().has(&DataKey::Admin) {
             panic_with_error!(&env, RegistryError::AlreadyInitialized);
@@ -1774,6 +2580,17 @@ impl HarpocratesRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::SchemaVersion, &(SchemaVersion::V2 as u32));
+        record_authority_history(
+            &env,
+            &admin,
+            ROLE_ADMIN,
+            TRANSITION_INITIALIZED,
+            Some(admin.clone()),
+            None,
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::RoleRevision, &1u32);
     }
 
     /// Return the persistent storage schema version.
@@ -1802,6 +2619,9 @@ impl HarpocratesRegistry {
     /// stamped `SchemaVersion` intact; V1 readers treat it as authoritative.
     pub fn upgrade_storage(env: Env, admin: Address) {
         require_admin(&env, &admin);
+        if is_council_active(&env) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
 
         let had_version = env.storage().persistent().has(&DataKey::SchemaVersion);
         let current_version: u32 = env
@@ -1827,9 +2647,60 @@ impl HarpocratesRegistry {
         };
 
         if actual_current < target_version {
-            // Migrations will be added here when moving to V2, V3, etc.
-            // V1 -> V2: Domain-separated nullifiers by verifier context (#325).
-            // Legacy nullifiers are preserved, so no iterative key rewrite is required.
+            // V1 -> V2: Domain-separated nullifiers by verifier context (#325)
+            // and strict admin/issuer role separation.
+            if let Some(mut conflicting) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, IssuerRecord>(&DataKey::Issuer(admin.clone()))
+            {
+                if conflicting.active {
+                    conflicting.active = false;
+                    env.storage()
+                        .persistent()
+                        .set(&DataKey::Issuer(admin.clone()), &conflicting);
+                    env.storage()
+                        .persistent()
+                        .remove(&DataKey::IssuerRotation(admin.clone()));
+                    IssuerRevoked {
+                        issuer: admin.clone(),
+                    }
+                    .publish(&env);
+                }
+            }
+
+            // Revoke conflicting legacy issuer authority held by the admin (#414)
+            let admin_addr: Address = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Admin)
+                .unwrap_or_else(|| panic_with_error!(&env, RegistryError::NotInitialized));
+            let issuer_key = DataKey::Issuer(admin_addr.clone());
+            if let Some(mut issuer_rec) = env
+                .storage()
+                .persistent()
+                .get::<_, IssuerRecord>(&issuer_key)
+            {
+                if issuer_rec.active {
+                    issuer_rec.active = false;
+                    env.storage().persistent().set(&issuer_key, &issuer_rec);
+                    env.storage()
+                        .persistent()
+                        .remove(&DataKey::IssuerRotation(admin_addr.clone()));
+                    IssuerRevoked {
+                        issuer: admin_addr.clone(),
+                    }
+                    .publish(&env);
+                    record_authority_history(
+                        &env,
+                        &admin_addr,
+                        ROLE_ISSUER,
+                        TRANSITION_CONFLICT_REVOKED,
+                        Some(admin_addr.clone()),
+                        Some(issuer_rec.metadata_hash),
+                    );
+                }
+            }
 
             env.storage()
                 .persistent()
@@ -1841,6 +2712,9 @@ impl HarpocratesRegistry {
             }
             .publish(&env);
         }
+
+        // Backfill legacy credential roots into the index (bounded per call) (#731).
+        backfill_credential_roots_step(&env);
     }
 
     /// Return the active storage schema version. Legacy deployments that have
@@ -1852,18 +2726,209 @@ impl HarpocratesRegistry {
             .unwrap_or(SchemaVersion::V1 as u32)
     }
 
+    /// Return the registry's operational configuration in one read-only call (#721).
+    ///
+    /// Safe to call both before and after `init`. Every field matches the
+    /// corresponding individual getter, and `paused_domains` is the bitwise-OR
+    /// of all registration domains that are currently paused (unexpired).
+    pub fn get_config(env: Env) -> RegistryConfig {
+        let proof_ttl = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProofTtl)
+            .unwrap_or(DEFAULT_PROOF_TTL_SECS);
+        let timelock_min_delay_secs = get_timelock_min_delay(&env);
+        let verifier: Option<Address> = env.storage().persistent().get(&DataKey::Verifier);
+        let verifier_state = get_verifier_rotation_state(&env);
+        let guardian: Option<Address> = env.storage().persistent().get(&DataKey::Guardian);
+        let schema_version = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SchemaVersion)
+            .unwrap_or(SchemaVersion::V1 as u32);
+        let revocation_root: Option<BytesN<32>> =
+            env.storage().persistent().get(&DataKey::RevocationRoot);
+
+        let now = env.ledger().timestamp();
+        let mut paused_domains = 0u32;
+        for bit in PAUSE_DOMAIN_SINGLE_BITS {
+            if domain_is_paused(&env, bit, now) {
+                paused_domains |= bit;
+            }
+        }
+
+        RegistryConfig {
+            proof_ttl,
+            timelock_min_delay_secs,
+            verifier,
+            verifier_state,
+            guardian,
+            schema_version,
+            revocation_root,
+            paused_domains,
+        }
+    }
+
     pub fn propose_admin(env: Env, admin: Address, pending_admin: Address) {
         require_admin(&env, &admin);
         require_admin_role_available(&env, &pending_admin);
 
+        let current_revision = Self::get_role_revision(env.clone());
+
+        if admin_proposal_already_queued(&env, &pending_admin, current_revision) {
+            return;
+        }
+
         env.storage()
             .persistent()
             .set(&DataKey::PendingAdmin, &pending_admin);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingAdminExpiry);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingAdminRevision, &current_revision);
         AdminProposed {
-            pending_admin,
-            current_admin: admin,
+            pending_admin: pending_admin.clone(),
+            current_admin: admin.clone(),
         }
         .publish(&env);
+        record_authority_history(
+            &env,
+            &pending_admin,
+            ROLE_ADMIN,
+            TRANSITION_PROPOSED,
+            Some(admin),
+            None,
+        );
+    }
+
+    /// Propose a pending admin with a bounded expiry window (`duration_secs`).
+    ///
+    /// The invitation is active while `ledger().timestamp() < expires_at` and
+    /// becomes expired once `ledger().timestamp() >= expires_at`.
+    pub fn propose_admin_with_expiry(
+        env: Env,
+        admin: Address,
+        pending_admin: Address,
+        duration_secs: u64,
+    ) {
+        require_admin(&env, &admin);
+        require_admin_role_available(&env, &pending_admin);
+
+        if duration_secs == 0 || duration_secs > MAX_ROLE_INVITATION_TTL_SECS {
+            panic_with_error!(&env, RegistryError::InvalidRoleInvitationExpiry);
+        }
+        let expires_at = env
+            .ledger()
+            .timestamp()
+            .checked_add(duration_secs)
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::InvalidRoleInvitationExpiry));
+
+        let current_revision = Self::get_role_revision(env.clone());
+        if admin_proposal_already_queued(&env, &pending_admin, current_revision) {
+            return;
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingAdmin, &pending_admin);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingAdminExpiry, &expires_at);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingAdminRevision, &current_revision);
+        AdminProposed {
+            pending_admin: pending_admin.clone(),
+            current_admin: admin.clone(),
+        }
+        .publish(&env);
+        record_authority_history(
+            &env,
+            &pending_admin,
+            ROLE_ADMIN,
+            TRANSITION_PROPOSED,
+            Some(admin),
+            None,
+        );
+    }
+
+    pub fn propose_admin_with_revision(
+        env: Env,
+        admin: Address,
+        pending_admin: Address,
+        expected_revision: u32,
+    ) {
+        let current_revision = Self::get_role_revision(env.clone());
+        if expected_revision != current_revision {
+            panic_with_error!(&env, RegistryError::RoleConflict);
+        }
+        Self::propose_admin(env, admin, pending_admin);
+    }
+
+    /// Return the current admin address, if initialized.
+    pub fn get_admin(env: Env) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::Admin)
+    }
+
+    /// Return the active pending admin address, or `None` if no invitation
+    /// exists or the invitation has expired. Read-only: never mutates state.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        let pending_admin: Address = env.storage().persistent().get(&DataKey::PendingAdmin)?;
+        let expires_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingAdminExpiry)
+            .unwrap_or(0);
+        if expires_at != 0 && env.ledger().timestamp() >= expires_at {
+            None
+        } else {
+            Some(pending_admin)
+        }
+    }
+
+    /// Inspect the current admin role invitation status and expiry without
+    /// mutating contract state or performing hidden cleanup.
+    pub fn get_role_invitation(env: Env) -> RoleInvitationView {
+        let pending_admin: Option<Address> = env.storage().persistent().get(&DataKey::PendingAdmin);
+        match pending_admin {
+            None => RoleInvitationView {
+                status: RoleInvitationStatus::Nonexistent,
+                pending_admin: None,
+                expires_at: 0,
+            },
+            Some(candidate) => {
+                let expires_at: u64 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::PendingAdminExpiry)
+                    .unwrap_or(0);
+                let status = if expires_at != 0 && env.ledger().timestamp() >= expires_at {
+                    RoleInvitationStatus::Expired
+                } else {
+                    RoleInvitationStatus::Active
+                };
+                RoleInvitationView {
+                    status,
+                    pending_admin: Some(candidate),
+                    expires_at,
+                }
+            }
+        }
+    }
+
+    /// Return the active authority/role configuration revision.
+    pub fn get_role_revision(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RoleRevision)
+            .unwrap_or(1u32)
+    }
+
+    /// Alias for get_role_revision.
+    pub fn get_authority_revision(env: Env) -> u32 {
+        Self::get_role_revision(env)
     }
 
     pub fn cancel_admin_transfer(env: Env, admin: Address) {
@@ -1875,11 +2940,25 @@ impl HarpocratesRegistry {
             .get(&DataKey::PendingAdmin)
             .unwrap_or_else(|| panic_with_error!(&env, RegistryError::NoPendingAdmin));
         env.storage().persistent().remove(&DataKey::PendingAdmin);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingAdminExpiry);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingAdminRevision);
         AdminTransferCancelled {
-            pending_admin,
-            current_admin: admin,
+            pending_admin: pending_admin.clone(),
+            current_admin: admin.clone(),
         }
         .publish(&env);
+        record_authority_history(
+            &env,
+            &pending_admin,
+            ROLE_ADMIN,
+            TRANSITION_CANCELLED,
+            Some(admin),
+            None,
+        );
     }
 
     pub fn accept_admin(env: Env, pending_admin: Address) {
@@ -1893,7 +2972,25 @@ impl HarpocratesRegistry {
         if proposed_admin != pending_admin {
             panic_with_error!(&env, RegistryError::Unauthorized);
         }
+        let expires_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingAdminExpiry)
+            .unwrap_or(0);
+        if expires_at != 0 && env.ledger().timestamp() >= expires_at {
+            panic_with_error!(&env, RegistryError::RoleInvitationExpired);
+        }
         require_admin_role_available(&env, &pending_admin);
+
+        let current_revision = Self::get_role_revision(env.clone());
+        let queued_revision: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingAdminRevision)
+            .unwrap_or(current_revision);
+        if queued_revision != current_revision {
+            panic_with_error!(&env, RegistryError::RoleConflict);
+        }
 
         let previous_admin: Address = env
             .storage()
@@ -1904,11 +3001,47 @@ impl HarpocratesRegistry {
             .persistent()
             .set(&DataKey::Admin, &pending_admin);
         env.storage().persistent().remove(&DataKey::PendingAdmin);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingAdminExpiry);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingAdminRevision);
+
+        let next_revision = current_revision.saturating_add(1);
+        env.storage()
+            .persistent()
+            .set(&DataKey::RoleRevision, &next_revision);
+
         AdminAccepted {
-            new_admin: pending_admin,
-            previous_admin,
+            new_admin: pending_admin.clone(),
+            previous_admin: previous_admin.clone(),
         }
         .publish(&env);
+        record_authority_history(
+            &env,
+            &previous_admin,
+            ROLE_ADMIN,
+            TRANSITION_REVOKED,
+            Some(pending_admin.clone()),
+            None,
+        );
+        record_authority_history(
+            &env,
+            &pending_admin,
+            ROLE_ADMIN,
+            TRANSITION_ACCEPTED,
+            Some(pending_admin.clone()),
+            None,
+        );
+    }
+
+    pub fn accept_admin_with_revision(env: Env, pending_admin: Address, expected_revision: u32) {
+        let current_revision = Self::get_role_revision(env.clone());
+        if expected_revision != current_revision {
+            panic_with_error!(&env, RegistryError::RoleConflict);
+        }
+        Self::accept_admin(env, pending_admin);
     }
 
     pub fn add_issuer(env: Env, admin: Address, issuer: Address, metadata_hash: BytesN<32>) {
@@ -1938,14 +3071,25 @@ impl HarpocratesRegistry {
             .persistent()
             .remove(&DataKey::IssuerRotation(issuer.clone()));
         IssuerAdded {
-            issuer,
-            metadata_hash,
+            issuer: issuer.clone(),
+            metadata_hash: metadata_hash.clone(),
         }
         .publish(&env);
+        record_authority_history(
+            &env,
+            &issuer,
+            ROLE_ISSUER,
+            TRANSITION_ADDED,
+            Some(admin),
+            Some(metadata_hash),
+        );
     }
 
     pub fn set_verifier(env: Env, admin: Address, verifier: Address) {
         require_admin(&env, &admin);
+        if is_council_active(&env) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
 
         env.storage()
             .persistent()
@@ -2055,6 +3199,9 @@ impl HarpocratesRegistry {
         rollback_window: u64,
     ) {
         require_admin(&env, &admin);
+        if is_council_active(&env) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
 
         let active_verifier = get_active_verifier(&env);
         let state = VerifierState {
@@ -2081,6 +3228,9 @@ impl HarpocratesRegistry {
 
     pub fn activate_verifier_rotation(env: Env, admin: Address) {
         require_admin(&env, &admin);
+        if is_council_active(&env) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
 
         let mut state = get_verifier_rotation_state(&env);
         let pending_verifier = state
@@ -2120,6 +3270,9 @@ impl HarpocratesRegistry {
 
     pub fn rollback_verifier_rotation(env: Env, admin: Address) {
         require_admin(&env, &admin);
+        if is_council_active(&env) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
 
         let state = get_verifier_rotation_state(&env);
         let active_verifier = state
@@ -2171,6 +3324,7 @@ impl HarpocratesRegistry {
                 expires_at: 0,
             },
         );
+        index_credential_root(&env, &credential_root);
         CredentialRootAdded {
             credential_root,
             metadata_hash,
@@ -2199,20 +3353,156 @@ impl HarpocratesRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::CredentialRootV2(credential_root.clone()), &record);
-        CredentialRootExpired { credential_root, expired_at: record.expires_at }.publish(&env);
+        CredentialRootExpired {
+            credential_root,
+            expired_at: record.expires_at,
+        }
+        .publish(&env);
     }
 
     pub fn get_credential_root(
         env: Env,
         credential_root: BytesN<32>,
     ) -> Option<CredentialRootRecord> {
+        get_credential_root_record_opt(&env, &credential_root)
+    }
+
+    /// Return the total number of indexed credential roots (#731).
+    pub fn get_credential_root_count(env: Env) -> u32 {
         env.storage()
             .persistent()
-            .get(&DataKey::CredentialRoot(credential_root))
+            .get(&DataKey::CredentialRootSeq)
+            .unwrap_or(0u32)
+    }
+
+    /// Enumerate credential roots and their current statuses across sequential IDs (#731).
+    ///
+    /// - `cursor`: ID offset to start scanning from (1-based sequential IDs).
+    ///   If `cursor == 0`, scanning begins at ID 1.
+    /// - `limit`: maximum number of roots to return; capped at `MAX_CREDENTIAL_ROOTS_PAGE`.
+    ///   If 0 or exceeding the cap, `limit` is clamped to `MAX_CREDENTIAL_ROOTS_PAGE`.
+    /// - Non-existent/deleted entries are skipped.
+    /// - Read-only query; no auth required.
+    pub fn list_credential_roots(env: Env, cursor: u32, limit: u32) -> CredentialRootPage {
+        let effective_limit = if limit == 0 || limit > MAX_CREDENTIAL_ROOTS_PAGE {
+            MAX_CREDENTIAL_ROOTS_PAGE
+        } else {
+            limit
+        };
+
+        let total_seq: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CredentialRootSeq)
+            .unwrap_or(0u32);
+
+        let mut roots = SorobanVec::new(&env);
+        let mut next_cursor: Option<u32> = None;
+
+        let mut id = if cursor == 0 { 1u32 } else { cursor };
+
+        while id <= total_seq {
+            if let Some(root) = env
+                .storage()
+                .persistent()
+                .get::<_, BytesN<32>>(&DataKey::CredentialRootIndex(id))
+            {
+                if let Some(record) = get_credential_root_record_opt(&env, &root) {
+                    let status = if record.status == STATUS_EXPIRED
+                        || (record.expires_at > 0 && env.ledger().timestamp() >= record.expires_at)
+                    {
+                        STATUS_EXPIRED
+                    } else {
+                        record.status
+                    };
+                    roots.push_back(CredentialRootEntry {
+                        root_hash: root,
+                        status,
+                    });
+                    if roots.len() == effective_limit {
+                        if id < total_seq {
+                            next_cursor = Some(id + 1);
+                        }
+                        break;
+                    }
+                }
+            }
+            id = id.saturating_add(1);
+        }
+
+        CredentialRootPage { roots, next_cursor }
+    }
+
+    /// Stage unique legacy credential roots for bounded backfill (#731, #1758).
+    pub fn stage_credential_roots_backfill(env: Env, admin: Address, roots: Vec<BytesN<32>>) {
+        require_admin(&env, &admin);
+
+        if roots.len() > MAX_ROOTS_BACKFILL_BATCH {
+            panic_with_error!(&env, RegistryError::BatchTooLarge);
+        }
+
+        let backfill_key = DataKey::CredentialRootsBackfillQueue;
+        let legacy_key = DataKey::CredentialRootsBackfill;
+        let mut queue: SorobanVec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&backfill_key)
+            .or_else(|| env.storage().persistent().get(&legacy_key))
+            .unwrap_or_else(|| SorobanVec::new(&env));
+
+        let mut staged_count = 0u32;
+        for root in roots.iter() {
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::CredentialRootIndexed(root.clone()))
+            {
+                continue;
+            }
+
+            let mut duplicate = false;
+            let mut i = 0u32;
+            while i < queue.len() {
+                if queue.get(i).unwrap() == root {
+                    duplicate = true;
+                    break;
+                }
+                i += 1;
+            }
+            if duplicate {
+                continue;
+            }
+
+            if queue.len() >= MAX_ROOTS_BACKFILL_QUEUE {
+                panic_with_error!(&env, RegistryError::BatchTooLarge);
+            }
+
+            queue.push_back(root);
+            staged_count = staged_count.saturating_add(1);
+        }
+
+        if queue.is_empty() {
+            env.storage().persistent().remove(&backfill_key);
+            env.storage().persistent().remove(&legacy_key);
+        } else {
+            env.storage().persistent().set(&backfill_key, &queue);
+            env.storage().persistent().remove(&legacy_key);
+        }
+
+        env.events().publish(
+            (
+                soroban_sdk::symbol_short!("credroot"),
+                soroban_sdk::symbol_short!("staged"),
+            ),
+            staged_count,
+        );
     }
 
     pub fn revoke_issuer(env: Env, admin: Address, issuer: Address) {
         require_admin(&env, &admin);
+        if is_council_active(&env) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
 
         let mut record = get_issuer_record(&env, &issuer);
         record.active = false;
@@ -2225,7 +3515,18 @@ impl HarpocratesRegistry {
         env.storage()
             .persistent()
             .remove(&DataKey::IssuerRotation(issuer.clone()));
-        IssuerRevoked { issuer }.publish(&env);
+        IssuerRevoked {
+            issuer: issuer.clone(),
+        }
+        .publish(&env);
+        record_authority_history(
+            &env,
+            &issuer,
+            ROLE_ISSUER,
+            TRANSITION_REVOKED,
+            Some(admin),
+            Some(record.metadata_hash),
+        );
     }
 
     /// Update an active issuer's metadata hash.
@@ -2258,11 +3559,19 @@ impl HarpocratesRegistry {
             .set(&DataKey::Issuer(issuer.clone()), &record);
 
         IssuerMetadataUpdated {
-            issuer,
+            issuer: issuer.clone(),
             previous_metadata_hash,
-            new_metadata_hash: metadata_hash,
+            new_metadata_hash: metadata_hash.clone(),
         }
         .publish(&env);
+        record_authority_history(
+            &env,
+            &issuer,
+            ROLE_ISSUER,
+            TRANSITION_METADATA_UPDATED,
+            Some(admin),
+            Some(metadata_hash),
+        );
     }
 
     /// Rotate an active issuer key to a replacement, opening a bounded grace
@@ -2347,13 +3656,30 @@ impl HarpocratesRegistry {
         );
 
         IssuerRotated {
-            previous_issuer,
-            replacement_issuer,
+            previous_issuer: previous_issuer.clone(),
+            replacement_issuer: replacement_issuer.clone(),
             rotated_at,
             grace_expires_at,
             grace_secs: resolved_grace,
         }
         .publish(&env);
+
+        record_authority_history(
+            &env,
+            &previous_issuer,
+            ROLE_ISSUER,
+            TRANSITION_ROTATED,
+            Some(admin.clone()),
+            Some(previous.metadata_hash),
+        );
+        record_authority_history(
+            &env,
+            &replacement_issuer,
+            ROLE_ISSUER,
+            TRANSITION_ADDED,
+            Some(admin),
+            Some(replacement.metadata_hash),
+        );
 
         grace_expires_at
     }
@@ -2386,11 +3712,13 @@ impl HarpocratesRegistry {
             .remove(&DataKey::IssuerRotation(issuer.clone()));
 
         IssuerRotationGraceExpired {
-            issuer,
+            issuer: issuer.clone(),
             replacement_issuer: record.replacement_issuer,
             grace_expires_at: record.grace_expires_at,
         }
         .publish(&env);
+
+        record_authority_history(&env, &issuer, ROLE_ISSUER, TRANSITION_FINALIZED, None, None);
     }
 
     /// The rotation grace record for `issuer`, when the key has rotated out and
@@ -2441,6 +3769,7 @@ impl HarpocratesRegistry {
 
     pub fn set_proof_ttl(env: Env, admin: Address, ttl_secs: u64) {
         require_admin(&env, &admin);
+        validate_proof_ttl(&env, ttl_secs);
         env.storage()
             .persistent()
             .set(&DataKey::ProofTtl, &ttl_secs);
@@ -2465,8 +3794,14 @@ impl HarpocratesRegistry {
         payload: BytesN<32>,
     ) -> u32 {
         require_admin(&env, &admin);
-        if action == 0 || action > 6 || action == 5 {
+        let Some(kind) = ProposalAction::proposable_from_u32(action) else {
             panic_with_error!(&env, RegistryError::InvalidProposalAction);
+        };
+        if kind == ProposalAction::SetTimelockMinDelay {
+            validate_timelock_delay(&env, decode_u64_payload(&payload));
+        }
+        if kind == ProposalAction::SetProofTtl {
+            validate_proof_ttl(&env, decode_u64_payload(&payload));
         }
         let pending_count: u32 = count_pending_proposals(&env);
         if pending_count >= MAX_PENDING_TIMELOCK_PROPOSALS {
@@ -2485,6 +3820,16 @@ impl HarpocratesRegistry {
             executed: false,
             cancelled: false,
         };
+        let intent = intent_digest(
+            &env,
+            TIMELOCK_INTENT_DOMAIN,
+            proposal.action,
+            &proposal.target,
+            &proposal.payload,
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::TimelockIntent(proposal_id), &intent);
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
@@ -2534,6 +3879,26 @@ impl HarpocratesRegistry {
         if now < proposal.min_execution_at {
             panic_with_error!(&env, RegistryError::ProposalNotReady);
         }
+        if is_council_active(&env) && (proposal.action == 1 || proposal.action == 2) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
+        // Intent digest: bind execution to the approved parameters (#1184).
+        let stored_intent: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TimelockIntent(proposal_id))
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::MissingIntentDigest));
+        let recomputed = intent_digest(
+            &env,
+            TIMELOCK_INTENT_DOMAIN,
+            proposal.action,
+            &proposal.target,
+            &proposal.payload,
+        );
+        if recomputed != stored_intent {
+            panic_with_error!(&env, RegistryError::IntentDigestMismatch);
+        }
+
         let mut mutable_proposal = proposal.clone();
         mutable_proposal.executed = true;
         env.storage()
@@ -2559,9 +3924,29 @@ impl HarpocratesRegistry {
         if proposal.cancelled {
             panic_with_error!(&env, RegistryError::ProposalCancelled);
         }
-        if proposal.action == ProposalAction::UpgradeWasm as u32 {
+        // A delay change must wait out the delay it changes, so it has no emergency path.
+        if proposal.action == ProposalAction::UpgradeWasm as u32
+            || proposal.action == ProposalAction::SetTimelockMinDelay as u32
+        {
             panic_with_error!(&env, RegistryError::InvalidProposalAction);
         }
+        // Intent digest: the emergency path is not a bypass (#1184).
+        let stored_intent: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TimelockIntent(proposal_id))
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::MissingIntentDigest));
+        let recomputed = intent_digest(
+            &env,
+            TIMELOCK_INTENT_DOMAIN,
+            proposal.action,
+            &proposal.target,
+            &proposal.payload,
+        );
+        if recomputed != stored_intent {
+            panic_with_error!(&env, RegistryError::IntentDigestMismatch);
+        }
+
         let mut mutable_proposal = proposal.clone();
         mutable_proposal.executed = true;
         env.storage()
@@ -2602,11 +3987,7 @@ impl HarpocratesRegistry {
     ///   If 0 or exceeding the cap, `limit` is clamped to `MAX_TIMELOCK_PROPOSALS_PAGE`.
     /// - Non-existent/deleted proposals are skipped.
     /// - Read-only query; no auth required.
-    pub fn list_timelock_proposals(
-        env: Env,
-        cursor: u32,
-        limit: u32,
-    ) -> TimelockProposalPage {
+    pub fn list_timelock_proposals(env: Env, cursor: u32, limit: u32) -> TimelockProposalPage {
         let effective_limit = if limit == 0 || limit > MAX_TIMELOCK_PROPOSALS_PAGE {
             MAX_TIMELOCK_PROPOSALS_PAGE
         } else {
@@ -2653,10 +4034,12 @@ impl HarpocratesRegistry {
 
     pub fn set_timelock_min_delay_secs(env: Env, admin: Address, delay_secs: u64) {
         require_admin(&env, &admin);
-        if delay_secs == 0 || delay_secs > MAX_TIMELOCK_MIN_DELAY_SECS {
-            panic_with_error!(&env, RegistryError::InvalidTimelockDelay);
-        }
+        validate_timelock_delay(&env, delay_secs);
         let previous = get_timelock_min_delay(&env);
+        // Increases apply at once; a decrease must go through a SetTimelockMinDelay proposal.
+        if delay_secs < previous {
+            panic_with_error!(&env, RegistryError::TimelockDecreaseRequiresProposal);
+        }
         env.storage()
             .persistent()
             .set(&DataKey::TimelockMinDelay, &delay_secs);
@@ -2667,6 +4050,360 @@ impl HarpocratesRegistry {
             set_by: admin,
         }
         .publish(&env);
+    }
+
+    // -----------------------------------------------------------------------
+    // Admin Council Governance
+    // -----------------------------------------------------------------------
+
+    /// Configure an optional multi-party admin council guarded by current admin
+    /// and the timelock min delay.
+    pub fn set_admin_council(env: Env, admin: Address, members: Vec<Address>, threshold: u32) {
+        require_admin(&env, &admin);
+
+        // If a council is currently active, changing it directly by single-admin is blocked.
+        if is_council_active(&env) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
+
+        if threshold == 0 || threshold > members.len() || members.len() > MAX_SIGNERS {
+            panic_with_error!(&env, RegistryError::InvalidProposalPayload);
+        }
+
+        // Distinct member enforcement (duplicate-signer rejection)
+        let len = members.len();
+        for i in 0..len {
+            for j in (i + 1)..len {
+                if members.get(i).unwrap() == members.get(j).unwrap() {
+                    panic_with_error!(&env, RegistryError::Unauthorized);
+                }
+            }
+        }
+
+        let now = env.ledger().timestamp();
+        let min_delay = get_timelock_min_delay(&env);
+        let effective_at = now.saturating_add(min_delay);
+
+        let council = AdminCouncil {
+            members: members.clone(),
+            threshold,
+            created_at: now,
+            effective_at,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::AdminCouncil, &council);
+
+        AdminCouncilSet {
+            threshold,
+            member_count: members.len(),
+            effective_at,
+        }
+        .publish(&env);
+    }
+
+    /// Return the active admin council, or None if no council is configured or still in timelock delay.
+    pub fn get_admin_council(env: Env) -> Option<AdminCouncil> {
+        let record = get_admin_council_record(&env)?;
+        if env.ledger().timestamp() >= record.effective_at {
+            Some(record)
+        } else {
+            None
+        }
+    }
+
+    /// Return the pending admin council currently in timelock delay, or None.
+    pub fn get_pending_admin_council(env: Env) -> Option<AdminCouncil> {
+        let record = get_admin_council_record(&env)?;
+        if env.ledger().timestamp() < record.effective_at {
+            Some(record)
+        } else {
+            None
+        }
+    }
+
+    /// Cancel a pending admin council before its timelock delay expires.
+    pub fn cancel_pending_admin_council(env: Env, admin: Address) {
+        require_admin(&env, &admin);
+        let record = get_admin_council_record(&env)
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::AlreadyCancelled));
+        if env.ledger().timestamp() >= record.effective_at {
+            panic_with_error!(&env, RegistryError::AlreadyCancelled);
+        }
+        env.storage().persistent().remove(&DataKey::AdminCouncil);
+        AdminCouncilCancelled {
+            admin,
+            cancelled_at: env.ledger().timestamp(),
+        }
+        .publish(&env);
+    }
+
+    /// Propose a critical action to the active admin council.
+    pub fn propose_council_action(
+        env: Env,
+        proposer: Address,
+        action: u32,
+        target: Address,
+        payload: BytesN<32>,
+    ) -> u32 {
+        let council = Self::get_admin_council(env.clone())
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::Unauthorized));
+
+        proposer.require_auth();
+
+        // Proposer must be a council member
+        let mut is_member = false;
+        for i in 0..council.members.len() {
+            if council.members.get(i).unwrap() == proposer {
+                is_member = true;
+                break;
+            }
+        }
+        if !is_member {
+            panic_with_error!(&env, RegistryError::Unauthorized);
+        }
+
+        if action == 0 || action > 7 {
+            panic_with_error!(&env, RegistryError::InvalidProposalAction);
+        }
+
+        let now = env.ledger().timestamp();
+        let proposal_id = next_council_proposal_id(&env);
+        let expires_at = now.saturating_add(DEFAULT_APPROVAL_TTL_SECS);
+
+        let proposal = CouncilProposal {
+            id: proposal_id,
+            action,
+            proposer: proposer.clone(),
+            target: target.clone(),
+            payload,
+            created_at: now,
+            expires_at,
+            approvals: SorobanVec::new(&env),
+            executed: false,
+            cancelled: false,
+        };
+
+        let intent = intent_digest(
+            &env,
+            COUNCIL_INTENT_DOMAIN,
+            proposal.action,
+            &proposal.target,
+            &proposal.payload,
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::CouncilIntent(proposal_id), &intent);
+        env.storage()
+            .persistent()
+            .set(&DataKey::CouncilProposal(proposal_id), &proposal);
+
+        CouncilProposalCreated {
+            proposal_id,
+            action,
+            proposer,
+            target,
+            created_at: now,
+            expires_at,
+        }
+        .publish(&env);
+
+        proposal_id
+    }
+
+    /// Record a council member's approval for a proposal.
+    pub fn approve_council_proposal(env: Env, member: Address, proposal_id: u32) -> bool {
+        let council = Self::get_admin_council(env.clone())
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::Unauthorized));
+
+        member.require_auth();
+
+        // Non-member rejection
+        let mut is_member = false;
+        for i in 0..council.members.len() {
+            if council.members.get(i).unwrap() == member {
+                is_member = true;
+                break;
+            }
+        }
+        if !is_member {
+            panic_with_error!(&env, RegistryError::Unauthorized);
+        }
+
+        let mut proposal = get_council_proposal_or_panic(&env, proposal_id);
+        if proposal.executed {
+            panic_with_error!(&env, RegistryError::ProposalAlreadyExecuted);
+        }
+        if proposal.cancelled {
+            panic_with_error!(&env, RegistryError::ProposalCancelled);
+        }
+        if env.ledger().timestamp() > proposal.expires_at {
+            panic_with_error!(&env, RegistryError::AlreadyExpired);
+        }
+
+        // Duplicate-signer rejection
+        for i in 0..proposal.approvals.len() {
+            if proposal.approvals.get(i).unwrap() == member {
+                panic_with_error!(&env, RegistryError::Unauthorized);
+            }
+        }
+
+        proposal.approvals.push_back(member.clone());
+        let count = proposal.approvals.len();
+        env.storage()
+            .persistent()
+            .set(&DataKey::CouncilProposal(proposal_id), &proposal);
+
+        CouncilProposalApproved {
+            proposal_id,
+            member,
+            approval_count: count,
+            threshold: council.threshold,
+        }
+        .publish(&env);
+
+        count >= council.threshold
+    }
+
+    /// Execute a council proposal once threshold distinct member approvals are gathered.
+    pub fn execute_council_proposal(env: Env, caller: Address, proposal_id: u32) {
+        let council = Self::get_admin_council(env.clone())
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::Unauthorized));
+
+        caller.require_auth();
+
+        let mut proposal = get_council_proposal_or_panic(&env, proposal_id);
+        if proposal.executed {
+            panic_with_error!(&env, RegistryError::ProposalAlreadyExecuted);
+        }
+        if proposal.cancelled {
+            panic_with_error!(&env, RegistryError::ProposalCancelled);
+        }
+        if env.ledger().timestamp() > proposal.expires_at {
+            panic_with_error!(&env, RegistryError::AlreadyExpired);
+        }
+
+        // Threshold enforcement
+        if proposal.approvals.len() < council.threshold {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
+
+        // Intent digest: bind execution to the approved parameters (#1184).
+        let stored_intent: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CouncilIntent(proposal_id))
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::MissingIntentDigest));
+        let recomputed = intent_digest(
+            &env,
+            COUNCIL_INTENT_DOMAIN,
+            proposal.action,
+            &proposal.target,
+            &proposal.payload,
+        );
+        if recomputed != stored_intent {
+            panic_with_error!(&env, RegistryError::IntentDigestMismatch);
+        }
+
+        proposal.executed = true;
+        env.storage()
+            .persistent()
+            .set(&DataKey::CouncilProposal(proposal_id), &proposal);
+
+        dispatch_council_action(&env, &proposal);
+
+        CouncilProposalExecuted {
+            proposal_id,
+            action: proposal.action,
+            executed_by: caller,
+            executed_at: env.ledger().timestamp(),
+        }
+        .publish(&env);
+    }
+
+    /// Cancel a council proposal using the compatibility reason code.
+    ///
+    /// New callers should use `cancel_council_proposal_reasoned`.
+    pub fn cancel_council_proposal(env: Env, caller: Address, proposal_id: u32) {
+        Self::cancel_council_proposal_internal(
+            env,
+            caller,
+            proposal_id,
+            CouncilCancellationReason::LegacyUnspecified,
+        );
+    }
+
+    /// Cancel a council proposal with a bounded, privacy-safe reason code.
+    pub fn cancel_council_proposal_reasoned(
+        env: Env,
+        caller: Address,
+        proposal_id: u32,
+        reason_code: CouncilCancellationReason,
+    ) {
+        Self::cancel_council_proposal_internal(env, caller, proposal_id, reason_code);
+    }
+
+    fn cancel_council_proposal_internal(
+        env: Env,
+        caller: Address,
+        proposal_id: u32,
+        reason_code: CouncilCancellationReason,
+    ) {
+        let council = Self::get_admin_council(env.clone())
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::Unauthorized));
+
+        caller.require_auth();
+
+        let mut proposal = get_council_proposal_or_panic(&env, proposal_id);
+        if proposal.executed {
+            panic_with_error!(&env, RegistryError::ProposalAlreadyExecuted);
+        }
+        if proposal.cancelled {
+            panic_with_error!(&env, RegistryError::AlreadyCancelled);
+        }
+
+        // Caller must be proposer, admin, or a council member
+        let admin: Option<Address> = env.storage().persistent().get(&DataKey::Admin);
+        let is_admin = admin.as_ref() == Some(&caller);
+        let is_proposer = proposal.proposer == caller;
+        let mut is_member = false;
+        for i in 0..council.members.len() {
+            if council.members.get(i).unwrap() == caller {
+                is_member = true;
+                break;
+            }
+        }
+
+        if !is_admin && !is_proposer && !is_member {
+            panic_with_error!(&env, RegistryError::Unauthorized);
+        }
+
+        proposal.cancelled = true;
+        env.storage()
+            .persistent()
+            .set(&DataKey::CouncilProposal(proposal_id), &proposal);
+
+        CouncilProposalCancelled {
+            proposal_id,
+            cancelled_by: caller,
+            cancelled_at: env.ledger().timestamp(),
+            reason_code,
+        }
+        .publish(&env);
+    }
+
+    pub fn get_council_proposal(env: Env, proposal_id: u32) -> Option<CouncilProposal> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CouncilProposal(proposal_id))
+    }
+
+    pub fn get_council_proposal_count(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CouncilProposalSeq)
+            .unwrap_or(0u32)
     }
 
     pub fn get_proof_status(env: Env, proof_id: BytesN<32>) -> ProofVerificationStatus {
@@ -2685,6 +4422,25 @@ impl HarpocratesRegistry {
                 }
                 ProofVerificationStatus::Valid
             }
+        }
+    }
+
+    /// Return status with the recorded first effective revocation ledger.
+    ///
+    /// Read-only. Legacy revocations have no recorded sequence and return
+    /// `None`; querying or repeating a revocation must never invent one.
+    pub fn get_proof_status_details(env: Env, proof_id: BytesN<32>) -> ProofStatusDetails {
+        let status = Self::get_proof_status(env.clone(), proof_id.clone());
+        let revoked_effective_ledger = if status == ProofVerificationStatus::Revoked {
+            env.storage()
+                .persistent()
+                .get(&DataKey::ProofRevocationLedger(proof_id))
+        } else {
+            None
+        };
+        ProofStatusDetails {
+            status,
+            revoked_effective_ledger,
         }
     }
 
@@ -2715,7 +4471,10 @@ impl HarpocratesRegistry {
     ///
     /// Returns `None` if the proof is not found.
     pub fn get_proof_assurance(env: Env, proof_id: BytesN<32>) -> Option<ProofAssurance> {
-        let record: ProofRecord = env.storage().persistent().get(&DataKey::Proof(proof_id.clone()))?;
+        let record: ProofRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Proof(proof_id.clone()))?;
         let status = Self::get_proof_status(env.clone(), proof_id.clone());
         let timestamp_assurance_level = Self::get_timestamp_claim(env.clone(), proof_id.clone())
             .map(|c| c.assurance)
@@ -2794,11 +4553,12 @@ impl HarpocratesRegistry {
         credential_root: BytesN<32>,
         proof: Bytes,
     ) -> ProofRecord {
+        require_initialized(&env);
         require_domain_unpaused(&env, PAUSE_DOMAIN_TIER1_REGISTRATION);
         require_unique(&env, &proof_id, &video_hash);
 
-        let verifier = get_active_verifier(&env);
-        if Self::has_nullifier(env.clone(), verifier.clone(), nullifier.clone()) {
+        let verifier_ctx = VerifierContext::load(&env);
+        if verifier_ctx.has_nullifier(&env, &nullifier) {
             panic_with_error!(&env, RegistryError::DuplicateNullifier);
         }
 
@@ -2809,7 +4569,7 @@ impl HarpocratesRegistry {
 
         env.storage()
             .persistent()
-            .set(&DataKey::VerifierNullifier(verifier, nullifier.clone()), &true);
+            .set(&DataKey::Nullifier(nullifier.clone()), &true);
 
         let expires_at = compute_expires_at(&env);
         let record = ProofRecord {
@@ -2866,10 +4626,10 @@ impl HarpocratesRegistry {
                 panic_with_error!(&env, RegistryError::StaleEpoch);
             }
 
-            let verifier = verifier_ctx.verifier(&env);
             if verifier_ctx.has_nullifier(&env, &parsed.nullifier) {
                 panic_with_error!(&env, RegistryError::DuplicateNullifier);
             }
+            let verifier = verifier_ctx.verifier(&env);
             verifier_ctx.require_verified_proof(
                 &env,
                 CIRCUIT_VERSION_SILENT_WITNESS_V2,
@@ -2877,9 +4637,10 @@ impl HarpocratesRegistry {
                 proof,
             );
 
-            env.storage()
-                .persistent()
-                .set(&DataKey::VerifierNullifier(verifier.clone(), parsed.nullifier.clone()), &true);
+            env.storage().persistent().set(
+                &DataKey::VerifierNullifier(verifier.clone(), parsed.nullifier.clone()),
+                &true,
+            );
 
             let expires_at = compute_expires_at(&env);
             save_record(
@@ -2910,10 +4671,10 @@ impl HarpocratesRegistry {
             }
             require_active_credential_root(&env, &parsed.credential_root);
 
-            let verifier = verifier_ctx.verifier(&env);
             if verifier_ctx.has_nullifier(&env, &parsed.nullifier) {
                 panic_with_error!(&env, RegistryError::DuplicateNullifier);
             }
+            let verifier = verifier_ctx.verifier(&env);
             verifier_ctx.require_verified_proof(
                 &env,
                 CIRCUIT_VERSION_SILENT_WITNESS_V1,
@@ -2921,9 +4682,52 @@ impl HarpocratesRegistry {
                 proof,
             );
 
-            env.storage()
-                .persistent()
-                .set(&DataKey::VerifierNullifier(verifier.clone(), parsed.nullifier.clone()), &true);
+            env.storage().persistent().set(
+                &DataKey::VerifierNullifier(verifier.clone(), parsed.nullifier.clone()),
+                &true,
+            );
+
+            let expires_at = compute_expires_at(&env);
+            save_record(
+                &env,
+                &proof_id,
+                ProofRecord {
+                    video_hash,
+                    metadata_hash,
+                    tier: TIER_SILENT_WITNESS,
+                    status: STATUS_REGISTERED,
+                    created_at: env.ledger().timestamp(),
+                    expires_at,
+                    source: None,
+                    issuer: None,
+                    nullifier: Some(parsed.nullifier),
+                    batch_size: 0,
+                },
+                None,
+            )
+        } else if input_len == SILENT_WITNESS_BROWSER_V1_INPUT_LEN {
+            // v1 browser artifact path (4 x 32 = 128 bytes, shipped in frontend/public/noir)
+            let parsed = parse_browser_silent_witness_public_inputs(&env, &public_inputs);
+            if parsed.video_hash != video_hash {
+                panic_with_error!(&env, RegistryError::InvalidPublicInputs);
+            }
+            require_active_credential_root(&env, &parsed.credential_root);
+
+            if verifier_ctx.has_nullifier(&env, &parsed.nullifier) {
+                panic_with_error!(&env, RegistryError::DuplicateNullifier);
+            }
+            let verifier = verifier_ctx.verifier(&env);
+            verifier_ctx.require_verified_proof(
+                &env,
+                CIRCUIT_VERSION_SILENT_WITNESS_V1,
+                public_inputs,
+                proof,
+            );
+
+            env.storage().persistent().set(
+                &DataKey::VerifierNullifier(verifier.clone(), parsed.nullifier.clone()),
+                &true,
+            );
 
             let expires_at = compute_expires_at(&env);
             save_record(
@@ -3057,7 +4861,7 @@ impl HarpocratesRegistry {
                 panic_with_error!(&env, RegistryError::DuplicateProof);
             }
 
-            // Check video hash uniqueness.
+            // Check video hash uniqueness (storage + earlier elements in batch).
             if env
                 .storage()
                 .persistent()
@@ -3065,10 +4869,20 @@ impl HarpocratesRegistry {
             {
                 panic_with_error!(&env, RegistryError::DuplicateVideo);
             }
+            for prev in 0..i {
+                if video_hashes.get(prev).unwrap() == video_hash {
+                    panic_with_error!(&env, RegistryError::DuplicateVideo);
+                }
+            }
 
-            // Check nullifier uniqueness.
+            // Check nullifier uniqueness (storage + earlier elements in batch).
             if verifier_ctx.has_nullifier(&env, &element.nullifier) {
                 panic_with_error!(&env, RegistryError::DuplicateNullifier);
+            }
+            for prev in 0..i {
+                if parsed.elements[prev as usize].nullifier == element.nullifier {
+                    panic_with_error!(&env, RegistryError::DuplicateNullifier);
+                }
             }
         }
 
@@ -3079,9 +4893,10 @@ impl HarpocratesRegistry {
             let element_proof_id = derive_element_proof_id(&env, &batch_id, i);
 
             // Consume the nullifier.
-            env.storage()
-                .persistent()
-                .set(&DataKey::VerifierNullifier(verifier.clone(), element.nullifier.clone()), &true);
+            env.storage().persistent().set(
+                &DataKey::VerifierNullifier(verifier.clone(), element.nullifier.clone()),
+                &true,
+            );
 
             let record = save_record(
                 &env,
@@ -3125,9 +4940,11 @@ impl HarpocratesRegistry {
         metadata_hash: BytesN<32>,
         proof_id: BytesN<32>,
     ) -> ProofRecord {
+        require_initialized(&env);
         require_domain_unpaused(&env, PAUSE_DOMAIN_TIER2_REGISTRATION);
         source.require_auth();
         require_unique(&env, &proof_id, &video_hash);
+        charge_issuer_quota(&env, &source);
 
         let expires_at = compute_expires_at(&env);
         let record = ProofRecord {
@@ -3146,6 +4963,120 @@ impl HarpocratesRegistry {
         record
     }
 
+    /// Register a Tier 2 source batch root.
+    ///
+    /// Allows high-volume Tier 2 sources to anchor many items in a single transaction
+    /// by committing the root of a binary Merkle tree.
+    pub fn register_source_batch_root(
+        env: Env,
+        source: Address,
+        root: BytesN<32>,
+        count: u32,
+        metadata_hash: BytesN<32>,
+    ) -> BatchRecord {
+        require_initialized(&env);
+        require_domain_unpaused(&env, PAUSE_DOMAIN_TIER2_REGISTRATION);
+        source.require_auth();
+
+        if count < MIN_SOURCE_BATCH_COUNT || count > MAX_SOURCE_BATCH_COUNT {
+            panic_with_error!(&env, RegistryError::BatchSizeExceeded);
+        }
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::SourceBatch(root.clone()))
+        {
+            panic_with_error!(&env, RegistryError::DuplicateProof);
+        }
+
+        let created_at = env.ledger().timestamp();
+        let record = BatchRecord {
+            root: root.clone(),
+            source: source.clone(),
+            count,
+            metadata_hash: metadata_hash.clone(),
+            created_at,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SourceBatch(root.clone()), &record);
+
+        SourceBatchRootRegistered {
+            root,
+            source,
+            count,
+            metadata_hash,
+            registered_at: created_at,
+        }
+        .publish(&env);
+
+        record
+    }
+
+    /// Verify cryptographic inclusion of a leaf in a source batch root.
+    ///
+    /// Evaluates a binary Merkle inclusion proof using SHA-256 with domain-separated
+    /// leaf (`0x00`) and node (`0x01`) hashing to prevent second-preimage attacks
+    /// by construction.
+    pub fn verify_source_batch_inclusion(
+        env: Env,
+        root: BytesN<32>,
+        leaf: BytesN<32>,
+        proof: Vec<BytesN<32>>,
+        index: u32,
+    ) -> bool {
+        let proof_len = proof.len();
+        if proof_len > MAX_SOURCE_BATCH_PROOF_LEN {
+            panic_with_error!(&env, RegistryError::InvalidInclusionProof);
+        }
+
+        if proof_len < 32 {
+            let max_capacity = 1u64 << proof_len;
+            if (index as u64) >= max_capacity {
+                panic_with_error!(&env, RegistryError::InvalidInclusionProof);
+            }
+        }
+
+        // Domain-separated leaf hashing: SHA-256(0x00 || leaf)
+        let mut leaf_preimage = Bytes::new(&env);
+        leaf_preimage.push_back(SOURCE_BATCH_LEAF_DOMAIN);
+        leaf_preimage.extend_from_slice(&leaf.to_array());
+        let mut current: BytesN<32> = env.crypto().sha256(&leaf_preimage).into();
+
+        // Walk up the Merkle path
+        for i in 0..proof_len {
+            let sibling = proof.get(i).unwrap();
+            let bit = (index >> i) & 1;
+
+            let mut node_preimage = Bytes::new(&env);
+            node_preimage.push_back(SOURCE_BATCH_NODE_DOMAIN);
+            if bit == 0 {
+                // current is left, sibling is right
+                node_preimage.extend_from_slice(&current.to_array());
+                node_preimage.extend_from_slice(&sibling.to_array());
+            } else {
+                // sibling is left, current is right
+                node_preimage.extend_from_slice(&sibling.to_array());
+                node_preimage.extend_from_slice(&current.to_array());
+            }
+
+            current = env.crypto().sha256(&node_preimage).into();
+        }
+
+        if current != root {
+            panic_with_error!(&env, RegistryError::InvalidInclusionProof);
+        }
+
+        true
+    }
+
+    /// Read-only query for a stored source batch record.
+    pub fn get_source_batch(env: Env, root: BytesN<32>) -> Option<BatchRecord> {
+        env.storage().persistent().get(&DataKey::SourceBatch(root))
+    }
+
     pub fn register_seal(
         env: Env,
         issuer: Address,
@@ -3162,6 +5093,7 @@ impl HarpocratesRegistry {
         if !issuer_record.active {
             panic_with_error!(&env, RegistryError::UnknownIssuer);
         }
+        charge_issuer_quota(&env, &issuer);
 
         let expires_at = compute_expires_at(&env);
         let record = ProofRecord {
@@ -3211,6 +5143,7 @@ impl HarpocratesRegistry {
         scope: u32,
         duration_secs: u64,
     ) -> u64 {
+        require_initialized(&env);
         grantor.require_auth();
 
         if grantor == delegate {
@@ -3267,6 +5200,7 @@ impl HarpocratesRegistry {
     /// delegation that does not exist is a no-op rather than an error, so
     /// retries and concurrent revocations converge.
     pub fn revoke_delegation(env: Env, revoker: Address, grantor: Address, delegate: Address) {
+        require_initialized(&env);
         revoker.require_auth();
 
         if revoker != grantor {
@@ -3365,6 +5299,9 @@ impl HarpocratesRegistry {
         let delegation =
             require_delegation(&env, &source, &delegate, DELEGATION_SCOPE_REGISTER_SOURCE);
         require_unique(&env, &proof_id, &video_hash);
+        // The quota is the source's, not the delegate's: delegation is
+        // exercised authority, so the attributed key pays for it (#806).
+        charge_issuer_quota(&env, &source);
 
         let expires_at = bounded_delegated_expiry(&env, delegation.expires_at);
         let record = ProofRecord {
@@ -3414,6 +5351,9 @@ impl HarpocratesRegistry {
         if !issuer_record.active {
             panic_with_error!(&env, RegistryError::UnknownIssuer);
         }
+        // The quota is the issuer's, not the delegate's: a delegate exercises
+        // the issuer's standing, so the issuer pays for it (#806).
+        charge_issuer_quota(&env, &issuer);
 
         let expires_at = bounded_delegated_expiry(&env, delegation.expires_at);
         let record = ProofRecord {
@@ -3439,10 +5379,376 @@ impl HarpocratesRegistry {
         record
     }
 
-    pub fn revoke_proof(env: Env, admin: Address, proof_id: BytesN<32>) {
-        require_admin(&env, &admin);
+    /// Read-only preflight for Tier 1 (Silent Witness) statement registration (#1199).
+    ///
+    /// Evaluates canonical public-field framing and current on-chain registry policy
+    /// without storing a proof, invoking an external verifier, requiring authorization,
+    /// or mutating storage.
+    ///
+    /// Separation of concerns:
+    /// - `preflight_accepted == true` means public field structure and active
+    ///   on-chain policy accept the candidate statement at the current ledger.
+    /// - `cryptographically_verified` is **always `false`**, `proof_stored` is
+    ///   **always `false`**, `requires_crypto_verify` is **always `true`**, and
+    ///   `stage` is [`PreflightStage::StructureAndPolicyOnly`], so callers can
+    ///   never confuse preflight acceptance with cryptographic proof verification
+    ///   or persistent registration.
+    pub fn preflight_statement(
+        env: Env,
+        video_hash: BytesN<32>,
+        metadata_hash: BytesN<32>,
+        envelope_version: u32,
+        proof_id: BytesN<32>,
+        public_inputs: Bytes,
+        proof_len: u32,
+    ) -> StatementPreflightResult {
+        if !env.storage().persistent().has(&DataKey::Admin) {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                0,
+                envelope_version,
+                RegistryError::NotInitialized as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
 
-        let mut record = get_proof_record(&env, &proof_id);
+        if domain_is_paused(
+            &env,
+            PAUSE_DOMAIN_TIER1_REGISTRATION,
+            env.ledger().timestamp(),
+        ) {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                0,
+                envelope_version,
+                RegistryError::Paused as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        if let Err(err) = check_preflight_envelope(&env, envelope_version, &metadata_hash) {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                0,
+                envelope_version,
+                err as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        if let Err(err) = check_preflight_unique(&env, &proof_id, &video_hash) {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                0,
+                envelope_version,
+                err as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        let input_len = public_inputs.len();
+        if input_len == SILENT_WITNESS_V2_BARE_INPUT_LEN {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                0,
+                envelope_version,
+                RegistryError::CircuitVersionMismatch as u32,
+                verifier_inputs::RejectCode::Length.as_code(),
+            );
+        }
+
+        let expected_domain = expected_domain_tag(&env).to_array();
+        let mut raw_inputs = [0u8; 512];
+        if input_len as usize > raw_inputs.len() {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                0,
+                envelope_version,
+                RegistryError::InvalidPublicInputs as u32,
+                verifier_inputs::RejectCode::Length.as_code(),
+            );
+        }
+        let input_len_usize = input_len as usize;
+        public_inputs.copy_into_slice(&mut raw_inputs[..input_len_usize]);
+        let input_slice = &raw_inputs[..input_len_usize];
+
+        let (parsed_video_hash, parsed_cred_root, parsed_nullifier, circuit_version) =
+            if input_len == verifier_inputs::SILENT_WITNESS_BROWSER_PUBLIC_INPUTS_LEN as u32 {
+                match verifier_inputs::parse_browser_silent_witness(input_slice) {
+                    Ok(parsed) => (
+                        parsed.video_hash,
+                        parsed.credential_root,
+                        parsed.nullifier,
+                        parsed.circuit_version,
+                    ),
+                    Err(code) => {
+                        return preflight_reject(
+                            TIER_SILENT_WITNESS,
+                            1,
+                            envelope_version,
+                            map_codec_reject_to_registry_error(code) as u32,
+                            code.as_code(),
+                        );
+                    }
+                }
+            } else if input_len == verifier_inputs::SILENT_WITNESS_V2_PUBLIC_INPUTS_LEN as u32 {
+                match verifier_inputs::parse_silent_witness_v2(input_slice, &expected_domain) {
+                    Ok(parsed) => {
+                        let parsed_scope = BytesN::from_array(&env, &parsed.verifier_scope);
+                        let epoch_val = bytes_to_u64_be(&parsed.epoch);
+                        let current_epoch = get_scope_epoch_raw(&env, &parsed_scope);
+                        if epoch_val != current_epoch {
+                            return preflight_reject(
+                                TIER_SILENT_WITNESS,
+                                parsed.circuit_version,
+                                envelope_version,
+                                RegistryError::StaleEpoch as u32,
+                                verifier_inputs::ACCEPTED_CODE,
+                            );
+                        }
+                        (
+                            parsed.video_hash,
+                            parsed.credential_root,
+                            parsed.nullifier,
+                            parsed.circuit_version,
+                        )
+                    }
+                    Err(code) => {
+                        return preflight_reject(
+                            TIER_SILENT_WITNESS,
+                            2,
+                            envelope_version,
+                            map_codec_reject_to_registry_error(code) as u32,
+                            code.as_code(),
+                        );
+                    }
+                }
+            } else if input_len == verifier_inputs::SILENT_WITNESS_PUBLIC_INPUTS_LEN as u32 {
+                match verifier_inputs::parse_silent_witness(input_slice, &expected_domain) {
+                    Ok(parsed) => (
+                        parsed.video_hash,
+                        parsed.credential_root,
+                        parsed.nullifier,
+                        parsed.circuit_version,
+                    ),
+                    Err(code) => {
+                        return preflight_reject(
+                            TIER_SILENT_WITNESS,
+                            1,
+                            envelope_version,
+                            map_codec_reject_to_registry_error(code) as u32,
+                            code.as_code(),
+                        );
+                    }
+                }
+            } else {
+                return preflight_reject(
+                    TIER_SILENT_WITNESS,
+                    0,
+                    envelope_version,
+                    RegistryError::InvalidPublicInputs as u32,
+                    verifier_inputs::RejectCode::Length.as_code(),
+                );
+            };
+
+        let parsed_video = BytesN::from_array(&env, &parsed_video_hash);
+        if parsed_video != video_hash {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                circuit_version,
+                envelope_version,
+                RegistryError::InvalidPublicInputs as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        let parsed_root = BytesN::from_array(&env, &parsed_cred_root);
+        if let Err(err) = check_active_credential_root(&env, &parsed_root) {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                circuit_version,
+                envelope_version,
+                err as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        let verifier_ctx = VerifierContext::load(&env);
+        let Some(_verifier) = verifier_ctx.verifier.as_ref() else {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                circuit_version,
+                envelope_version,
+                RegistryError::VerifierNotSet as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        };
+
+        if let Err(err) = check_supported_circuit_version(&verifier_ctx, circuit_version) {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                circuit_version,
+                envelope_version,
+                err as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        let parsed_null = BytesN::from_array(&env, &parsed_nullifier);
+        if verifier_ctx.has_nullifier(&env, &parsed_null) {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                circuit_version,
+                envelope_version,
+                RegistryError::DuplicateNullifier as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        if let Err(code) = verifier_inputs::check_proof_bounds(proof_len) {
+            return preflight_reject(
+                TIER_SILENT_WITNESS,
+                circuit_version,
+                envelope_version,
+                RegistryError::InvalidProof as u32,
+                code.as_code(),
+            );
+        }
+
+        preflight_accept(TIER_SILENT_WITNESS, circuit_version, envelope_version)
+    }
+
+    /// Read-only preflight for a Tier 2 (Consistent Source) or Tier 3 (Public
+    /// Seal) statement registration (#1199).
+    ///
+    /// Validates tier selection (`2` or `3`), initialization, per-tier pause
+    /// domains, metadata envelope version, role conflict, statement uniqueness,
+    /// issuer standing, and caller quota availability without requiring account
+    /// signature authorization, storing proof records, or mutating quota counters.
+    ///
+    /// Separation of concerns: `cryptographically_verified` and `proof_stored`
+    /// are always `false` and `requires_crypto_verify` is always `true` because
+    /// account signature authorization (`require_auth`) is enforced only on the
+    /// actual `register_source` / `register_seal` write transaction.
+    pub fn preflight_tier_statement(
+        env: Env,
+        tier: u32,
+        actor: Address,
+        video_hash: BytesN<32>,
+        metadata_hash: BytesN<32>,
+        envelope_version: u32,
+        proof_id: BytesN<32>,
+    ) -> StatementPreflightResult {
+        if tier != TIER_CONSISTENT_SOURCE && tier != TIER_PUBLIC_SEAL {
+            return preflight_reject(
+                tier,
+                0,
+                envelope_version,
+                RegistryError::InvalidPublicInputs as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        let Some(admin) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::Admin)
+        else {
+            return preflight_reject(
+                tier,
+                0,
+                envelope_version,
+                RegistryError::NotInitialized as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        };
+
+        let pause_domain = if tier == TIER_CONSISTENT_SOURCE {
+            PAUSE_DOMAIN_TIER2_REGISTRATION
+        } else {
+            PAUSE_DOMAIN_TIER3_REGISTRATION
+        };
+        if domain_is_paused(&env, pause_domain, env.ledger().timestamp()) {
+            return preflight_reject(
+                tier,
+                0,
+                envelope_version,
+                RegistryError::Paused as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        if let Err(err) = check_preflight_envelope(&env, envelope_version, &metadata_hash) {
+            return preflight_reject(
+                tier,
+                0,
+                envelope_version,
+                err as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        if tier == TIER_PUBLIC_SEAL && actor == admin {
+            return preflight_reject(
+                tier,
+                0,
+                envelope_version,
+                RegistryError::RoleConflict as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        if let Err(err) = check_preflight_unique(&env, &proof_id, &video_hash) {
+            return preflight_reject(
+                tier,
+                0,
+                envelope_version,
+                err as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        if tier == TIER_PUBLIC_SEAL {
+            let active_issuer = env
+                .storage()
+                .persistent()
+                .get::<DataKey, IssuerRecord>(&DataKey::Issuer(actor.clone()))
+                .map(|r| r.active)
+                .unwrap_or(false);
+            if !active_issuer {
+                return preflight_reject(
+                    tier,
+                    0,
+                    envelope_version,
+                    RegistryError::UnknownIssuer as u32,
+                    verifier_inputs::ACCEPTED_CODE,
+                );
+            }
+        }
+
+        if let Err(err) = check_issuer_quota_available(&env, &actor) {
+            return preflight_reject(
+                tier,
+                0,
+                envelope_version,
+                err as u32,
+                verifier_inputs::ACCEPTED_CODE,
+            );
+        }
+
+        preflight_accept(tier, 0, envelope_version)
+    }
+
+    fn revoke_proof_internal(env: &Env, admin: &Address, proof_id: &BytesN<32>, reason_code: u32) {
+        let mut record = get_proof_record(env, proof_id);
+        // Only the first transition has a known effective ledger. In particular,
+        // do not backfill legacy revocations from the ledger of a later retry.
+        if record.status != STATUS_REVOKED {
+            env.storage().persistent().set(
+                &DataKey::ProofRevocationLedger(proof_id.clone()),
+                &env.ledger().sequence(),
+            );
+        }
         record.status = STATUS_REVOKED;
         env.storage()
             .persistent()
@@ -3451,14 +5757,45 @@ impl HarpocratesRegistry {
             proof_id: proof_id.clone(),
             status: STATUS_REVOKED,
         }
-        .publish(&env);
+        .publish(env);
         record_proof_history(
-            &env,
-            &proof_id,
+            env,
+            proof_id,
             ProofLifecycleAction::Revoked as u32,
-            Some(admin),
-            1,
+            Some(admin.clone()),
+            reason_code,
         );
+    }
+
+    pub fn revoke_proof(env: Env, admin: Address, proof_id: BytesN<32>) {
+        require_admin(&env, &admin);
+        Self::revoke_proof_internal(&env, &admin, &proof_id, 1);
+    }
+
+    /// Revoke multiple proofs in a single transaction during incident response.
+    ///
+    /// Reuses the single-revoke path so history entries and events are identical per proof.
+    /// Bounded by [`MAX_REVOKE_PROOFS_BATCH_SIZE`] against the execution budget.
+    /// Fails atomically on any invalid proof.
+    pub fn revoke_proofs(
+        env: Env,
+        admin: Address,
+        proof_ids: soroban_sdk::Vec<BytesN<32>>,
+        reason_code: u32,
+    ) {
+        require_admin(&env, &admin);
+
+        if proof_ids.len() > MAX_REVOKE_PROOFS_BATCH_SIZE {
+            panic_with_error!(&env, RegistryError::BatchTooLarge);
+        }
+
+        if reason_code > 255 {
+            panic_with_error!(&env, RegistryError::InvalidReasonCode);
+        }
+
+        for proof_id in proof_ids.iter() {
+            Self::revoke_proof_internal(&env, &admin, &proof_id, reason_code);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -3488,7 +5825,7 @@ impl HarpocratesRegistry {
 
         let mut record = get_proof_record(&env, &proof_id);
         if record.status == STATUS_REVOKED {
-            panic_with_error!(&env, RegistryError::Unauthorized);
+            panic_with_error!(&env, RegistryError::ProofAlreadyRevoked);
         }
         if record.status == STATUS_EXPIRED {
             panic_with_error!(&env, RegistryError::AlreadyExpired);
@@ -3503,9 +5840,15 @@ impl HarpocratesRegistry {
             &env,
             &proof_id,
             ProofLifecycleAction::Expired as u32,
-            Some(admin),
+            Some(admin.clone()),
             reason_code,
         );
+        ProofExpired {
+            proof_id,
+            reason_code,
+            admin,
+        }
+        .publish(&env);
     }
 
     pub fn correct_proof(
@@ -3572,6 +5915,173 @@ impl HarpocratesRegistry {
         env.storage()
             .persistent()
             .get(&DataKey::ProofHistorySeq(proof_id))
+            .unwrap_or(0)
+    }
+
+    pub fn get_proof_history(
+        env: Env,
+        proof_id: BytesN<32>,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<ProofHistoryEntry> {
+        if limit == 0 || limit > MAX_HISTORY_LIMIT {
+            panic_with_error!(&env, RegistryError::HistoryLimitExceeded);
+        }
+
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProofHistorySeq(proof_id.clone()))
+            .unwrap_or(0);
+
+        let mut entries = SorobanVec::new(&env);
+        if offset >= total {
+            return entries;
+        }
+
+        let end = offset.saturating_add(limit).min(total);
+        for seq in (offset + 1)..=end {
+            if let Some(entry) = env
+                .storage()
+                .persistent()
+                .get::<_, ProofHistoryEntry>(&DataKey::ProofHistoryEntry(proof_id.clone(), seq))
+            {
+                entries.push_back(entry);
+            }
+        }
+
+        entries
+    }
+
+    /// Return a bounded, paginated slice of the global institutional authority transition history.
+    pub fn get_authority_history(env: Env, offset: u32, limit: u32) -> AuthorityHistoryPage {
+        if limit == 0 || limit > MAX_AUTHORITY_HISTORY_PAGE {
+            panic_with_error!(&env, RegistryError::HistoryLimitExceeded);
+        }
+
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AuthorityHistorySeq)
+            .unwrap_or(0);
+
+        let mut entries = SorobanVec::new(&env);
+        if offset >= total {
+            return AuthorityHistoryPage {
+                entries,
+                next_offset: offset,
+                next_cursor: None,
+                total,
+            };
+        }
+
+        let end = offset.saturating_add(limit).min(total);
+        for seq in (offset + 1)..=end {
+            if let Some(entry) = env
+                .storage()
+                .persistent()
+                .get::<_, AuthorityHistoryEntry>(&DataKey::AuthorityHistoryEntry(seq))
+            {
+                entries.push_back(entry);
+            }
+        }
+
+        let next_offset = end;
+        let next_cursor = if next_offset < total {
+            Some(next_offset)
+        } else {
+            None
+        };
+
+        AuthorityHistoryPage {
+            entries,
+            next_offset,
+            next_cursor,
+            total,
+        }
+    }
+
+    /// Return a bounded, paginated slice of authority transitions for a specific historical approver.
+    pub fn get_approver_authority_history(
+        env: Env,
+        approver: Address,
+        offset: u32,
+        limit: u32,
+    ) -> AuthorityHistoryPage {
+        if limit == 0 || limit > MAX_AUTHORITY_HISTORY_PAGE {
+            panic_with_error!(&env, RegistryError::HistoryLimitExceeded);
+        }
+
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ApproverAuthorityHistorySeq(approver.clone()))
+            .unwrap_or(0);
+
+        let mut entries = SorobanVec::new(&env);
+        if offset >= total {
+            return AuthorityHistoryPage {
+                entries,
+                next_offset: offset,
+                next_cursor: None,
+                total,
+            };
+        }
+
+        let end = offset.saturating_add(limit).min(total);
+        for seq in (offset + 1)..=end {
+            if let Some(entry) = env.storage().persistent().get::<_, AuthorityHistoryEntry>(
+                &DataKey::ApproverAuthorityHistoryEntry(approver.clone(), seq),
+            ) {
+                entries.push_back(entry);
+            }
+        }
+
+        let next_offset = end;
+        let next_cursor = if next_offset < total {
+            Some(next_offset)
+        } else {
+            None
+        };
+
+        AuthorityHistoryPage {
+            entries,
+            next_offset,
+            next_cursor,
+            total,
+        }
+    }
+
+    /// Look up a specific authority history transition by its 1-based sequential reference.
+    pub fn get_authority_history_at(env: Env, reference: u32) -> Option<AuthorityHistoryEntry> {
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AuthorityHistorySeq)
+            .unwrap_or(0);
+
+        if reference == 0 || reference > total {
+            return None;
+        }
+
+        env.storage()
+            .persistent()
+            .get(&DataKey::AuthorityHistoryEntry(reference))
+    }
+
+    /// Return the total count of recorded global institutional authority transitions.
+    pub fn get_authority_history_count(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AuthorityHistorySeq)
+            .unwrap_or(0)
+    }
+
+    /// Return the total count of authority transitions for a given historical approver.
+    pub fn get_approver_history_count(env: Env, approver: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ApproverAuthorityHistorySeq(approver))
             .unwrap_or(0)
     }
 
@@ -3711,16 +6221,190 @@ impl HarpocratesRegistry {
         proof_id.and_then(|id| env.storage().persistent().get(&DataKey::Proof(id)))
     }
 
+    /// Return the verification status of multiple videos in a single batch query,
+    /// resolving video hashes to their underlying proof verification statuses.
+    ///
+    /// Unknown video hashes return `ProofVerificationStatus::NotFound` instead of failing the batch.
+    /// The maximum number of video hashes in a single batch is bounded (100) to match `get_proof_statuses`.
+    pub fn get_statuses_by_video(
+        env: Env,
+        video_hashes: soroban_sdk::Vec<BytesN<32>>,
+    ) -> soroban_sdk::Vec<ProofVerificationStatus> {
+        let max_batch_size = 100;
+        if video_hashes.len() > max_batch_size {
+            panic_with_error!(&env, RegistryError::BatchTooLarge);
+        }
+
+        let mut statuses = SorobanVec::new(&env);
+        for video_hash in video_hashes.iter() {
+            let proof_id: Option<BytesN<32>> =
+                env.storage().persistent().get(&DataKey::Video(video_hash));
+            let status = match proof_id {
+                Some(id) => Self::get_proof_status(env.clone(), id),
+                None => ProofVerificationStatus::NotFound,
+            };
+            statuses.push_back(status);
+        }
+        statuses
+    }
+
     pub fn has_nullifier(env: Env, verifier: Address, nullifier: BytesN<32>) -> bool {
-        if env.storage().persistent().has(&DataKey::VerifierNullifier(verifier, nullifier.clone())) {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::VerifierNullifier(verifier, nullifier.clone()))
+        {
             true
         } else {
-            env.storage().persistent().has(&DataKey::Nullifier(nullifier))
+            env.storage()
+                .persistent()
+                .has(&DataKey::Nullifier(nullifier))
         }
     }
 
     pub fn get_issuer(env: Env, issuer: Address) -> Option<IssuerRecord> {
         env.storage().persistent().get(&DataKey::Issuer(issuer))
+    }
+
+    /// Read-only query: assess whether an institutional role can be revoked
+    /// under current governance policy, identifying affected delegations,
+    /// outstanding approvals, and pending revocation proposals (#1193).
+    pub fn get_role_revocation_readiness(env: Env, role: Address) -> RoleRevocationReadinessReport {
+        let is_admin = match env
+            .storage()
+            .persistent()
+            .get::<_, Address>(&DataKey::Admin)
+        {
+            Some(admin) => admin == role,
+            None => false,
+        };
+
+        let issuer_record = env
+            .storage()
+            .persistent()
+            .get::<_, IssuerRecord>(&DataKey::Issuer(role.clone()));
+        let is_issuer = issuer_record.is_some();
+        let is_active_issuer = issuer_record.as_ref().map(|r| r.active).unwrap_or(false);
+
+        let council_opt = get_admin_council_record(&env);
+        let is_council_member = if let Some(ref council) = council_opt {
+            let mut member = false;
+            for m in council.members.iter() {
+                if m == role {
+                    member = true;
+                    break;
+                }
+            }
+            member
+        } else {
+            false
+        };
+
+        let delegations_affected = delegation_count(&env, &role);
+
+        let now = env.ledger().timestamp();
+        let council_active = is_council_active(&env);
+        let council_threshold = council_opt.as_ref().map(|c| c.threshold).unwrap_or(0);
+
+        let council_seq: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CouncilProposalSeq)
+            .unwrap_or(0);
+
+        let mut outstanding_approvals: u32 = 0;
+        let mut pending_revocation_proposals: u32 = 0;
+        let mut revocation_proposal_approvals: u32 = 0;
+        let mut council_threshold_met = false;
+
+        for id in 1..=council_seq {
+            if let Some(prop) = env
+                .storage()
+                .persistent()
+                .get::<_, CouncilProposal>(&DataKey::CouncilProposal(id))
+            {
+                if !prop.executed && !prop.cancelled && now <= prop.expires_at {
+                    for a in prop.approvals.iter() {
+                        if a == role {
+                            outstanding_approvals = outstanding_approvals.saturating_add(1);
+                            break;
+                        }
+                    }
+                    if prop.action == CouncilAction::RevokeIssuer as u32 && prop.target == role {
+                        pending_revocation_proposals =
+                            pending_revocation_proposals.saturating_add(1);
+                        let app_count = prop.approvals.len();
+                        if app_count > revocation_proposal_approvals {
+                            revocation_proposal_approvals = app_count;
+                        }
+                        if council_active && council_threshold > 0 && app_count >= council_threshold
+                        {
+                            council_threshold_met = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let timelock_seq: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProposalSeq)
+            .unwrap_or(0);
+
+        let mut timelock_ready = false;
+        for id in 1..=timelock_seq {
+            if let Some(prop) = env
+                .storage()
+                .persistent()
+                .get::<_, TimelockProposal>(&DataKey::Proposal(id))
+            {
+                if !prop.executed && !prop.cancelled {
+                    if prop.action == ProposalAction::RevokeIssuer as u32 && prop.target == role {
+                        pending_revocation_proposals =
+                            pending_revocation_proposals.saturating_add(1);
+                        if now >= prop.min_execution_at {
+                            timelock_ready = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_active_rotation_grace = if let Some(rot) =
+            env.storage()
+                .persistent()
+                .get::<_, IssuerRotationRecord>(&DataKey::IssuerRotation(role.clone()))
+        {
+            now < rot.grace_expires_at
+        } else {
+            false
+        };
+
+        let revocation_ready = if is_active_issuer {
+            if council_active {
+                council_threshold_met || timelock_ready
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        RoleRevocationReadinessReport {
+            role,
+            is_issuer,
+            is_active_issuer,
+            is_council_member,
+            is_admin,
+            delegations_affected,
+            outstanding_approvals,
+            pending_revocation_proposals,
+            revocation_proposal_approvals,
+            has_active_rotation_grace,
+            council_governance_active: council_active,
+            revocation_ready,
+        }
     }
 
     /// Record a verifiable derivative of one or more existing artefacts, and
@@ -3752,6 +6436,7 @@ impl HarpocratesRegistry {
         output_digest: BytesN<32>,
         depth: u32,
     ) -> LineageRecord {
+        require_initialized(&env);
         actor.require_auth();
 
         // A lineage record is immutable evidence. Re-registering an output
@@ -3765,6 +6450,7 @@ impl HarpocratesRegistry {
             panic_with_error!(&env, RegistryError::DuplicateLineage);
         }
 
+        let derived_depth = validate_lineage(&env, &parent_proof_ids, &output_digest, depth);
         let parent_commitments = collect_lineage_parent_commitments(&env, &parent_proof_ids);
 
         let record = LineageRecord {
@@ -3802,6 +6488,11 @@ impl HarpocratesRegistry {
         env.storage()
             .persistent()
             .get(&DataKey::Lineage(output_digest))
+    }
+
+    /// Return how many derivatives have charged `parent_proof_id`'s out-degree budget (#333).
+    pub fn get_lineage_child_count(env: Env, parent_proof_id: BytesN<32>) -> u32 {
+        lineage_child_count(&env, &parent_proof_id)
     }
 
     // -----------------------------------------------------------------------
@@ -4014,9 +6705,13 @@ impl HarpocratesRegistry {
 
     pub fn set_revocation_root(env: Env, admin: Address, revocation_root: BytesN<32>) {
         require_admin(&env, &admin);
+        if is_council_active(&env) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
         env.storage()
             .persistent()
             .set(&DataKey::RevocationRoot, &revocation_root);
+        append_revocation_root_history(&env, &revocation_root);
         RevocationRootSet { revocation_root }.publish(&env);
     }
 
@@ -4024,17 +6719,82 @@ impl HarpocratesRegistry {
         env.storage().persistent().get(&DataKey::RevocationRoot)
     }
 
+    /// Return the bounded history of recent revocation roots in chronological
+    /// order (oldest first, current active root last), up to
+    /// [`MAX_REVOCATION_ROOT_HISTORY`] entries.
+    pub fn get_revocation_roots(env: Env) -> soroban_sdk::Vec<RevocationRootEntry> {
+        if let Some(history) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, SorobanVec<RevocationRootEntry>>(&DataKey::RevocationRoots)
+        {
+            return history;
+        }
+        let mut fallback = SorobanVec::new(&env);
+        if let Some(current) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, BytesN<32>>(&DataKey::RevocationRoot)
+        {
+            fallback.push_back(RevocationRootEntry {
+                root: current,
+                activation_ledger: 0,
+            });
+        }
+        fallback
+    }
+
+    /// Configure the grace window (in ledgers) during which recent previous
+    /// revocation roots in the ring buffer remain accepted by
+    /// [`Self::check_non_revocation`].
+    ///
+    /// Admin-only. Setting `grace_ledgers == 0` disables the grace window so
+    /// only the current root is accepted. Values above
+    /// [`MAX_REVOCATION_ROOT_GRACE_LEDGERS`] are rejected with
+    /// [`RegistryError::InvalidPublicInputs`].
+    pub fn set_revocation_root_grace_window(env: Env, admin: Address, grace_ledgers: u32) {
+        require_admin(&env, &admin);
+        if grace_ledgers > MAX_REVOCATION_ROOT_GRACE_LEDGERS {
+            panic_with_error!(&env, RegistryError::InvalidPublicInputs);
+        }
+        let previous_grace_ledgers = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RevocationRootGraceWindow)
+            .unwrap_or(DEFAULT_REVOCATION_ROOT_GRACE_LEDGERS);
+        env.storage()
+            .persistent()
+            .set(&DataKey::RevocationRootGraceWindow, &grace_ledgers);
+        RevocationRootGraceWindowSet {
+            previous_grace_ledgers,
+            new_grace_ledgers: grace_ledgers,
+            set: Symbol::new(&env, "set"),
+            set_by: admin,
+        }
+        .publish(&env);
+    }
+
+    /// Return the configured grace window (in ledgers) for accepting previous
+    /// revocation roots, defaulting to [`DEFAULT_REVOCATION_ROOT_GRACE_LEDGERS`].
+    pub fn get_revocation_root_grace_window(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RevocationRootGraceWindow)
+            .unwrap_or(DEFAULT_REVOCATION_ROOT_GRACE_LEDGERS)
+    }
+
     /// Verify a non-revocation proof produced by the `revocation_witness`
     /// Noir circuit.
     ///
     /// The proof demonstrates that `credential_root` is **not** a member of
-    /// the currently-published revocation tree (`revocation_root`) without
+    /// the currently-published revocation tree (`revocation_root`) — or a
+    /// recent previous root still within the configured grace window — without
     /// revealing which revoked credentials exist or which identity is acting.
     ///
     /// # Public input layout (128 bytes, 4 x BN254 field elements)
     ///
     /// ```text
-    /// [  0.. 32)  revocation_root   - must match the on-chain stored root
+    /// [  0.. 32)  revocation_root   - must match the current root or a recent root within the grace window
     /// [ 32.. 64)  nullifier         - one-use replay guard
     /// [ 64.. 96)  domain_separator  - must match REVOCATION_DOMAIN_SEPARATOR
     /// [ 96..128)  credential_root   - must be registered & active on-chain
@@ -4044,12 +6804,13 @@ impl HarpocratesRegistry {
     ///
     /// - `NotInitialized`      if no revocation root has been published yet
     /// - `VerifierNotSet`       if no external verifier contract is configured
-    /// - `InvalidPublicInputs`  if the domain separator or layout is wrong
+    /// - `InvalidPublicInputs`  if the domain separator, layout, or revocation root (unknown/outside grace window) is invalid
     /// - `UnknownCredentialRoot` if the credential has not been registered
     /// - `RevokedCredentialRoot` if the credential root has been revoked
     /// - `DuplicateNullifier`   if this nullifier was already consumed
     /// - `InvalidProof`         if the external verifier rejects the proof
     pub fn check_non_revocation(env: Env, public_inputs: Bytes, proof: Bytes) {
+        require_initialized(&env);
         let parsed = parse_revocation_public_inputs(&env, &public_inputs);
 
         // 1. Domain binding - must match the expected version tag.
@@ -4058,34 +6819,89 @@ impl HarpocratesRegistry {
             panic_with_error!(&env, RegistryError::InvalidPublicInputs);
         }
 
-        // 2. Revocation root - must match the currently published root.
+        // 2. Revocation root - must match the currently published root or a
+        //    recent root in the bounded history ring buffer within the grace window.
         let stored_root: BytesN<32> = env
             .storage()
             .persistent()
             .get(&DataKey::RevocationRoot)
             .unwrap_or_else(|| panic_with_error!(&env, RegistryError::NotInitialized));
+
         if parsed.revocation_root != stored_root {
-            panic_with_error!(&env, RegistryError::InvalidPublicInputs);
+            let history: SorobanVec<RevocationRootEntry> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::RevocationRoots)
+                .unwrap_or_else(|| SorobanVec::new(&env));
+            let grace_ledgers: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::RevocationRootGraceWindow)
+                .unwrap_or(DEFAULT_REVOCATION_ROOT_GRACE_LEDGERS);
+            let current_ledger = env.ledger().sequence();
+
+            // Locate `parsed.revocation_root` in the history buffer.
+            // A previous root at index `i` was superseded when the next root
+            // at index `i + 1` was activated (`superseded_at = history[i + 1].activation_ledger`),
+            // and remains valid while `current_ledger <= superseded_at + grace_ledgers`
+            // (with `grace_ledgers > 0`) AND `current_ledger <= entry.activation_ledger + grace_ledgers`
+            // is also respected when checking age since replacement. Specifically, a root is
+            // within the grace window if `grace_ledgers > 0` and the time elapsed since it was
+            // superseded (or since its activation) is within `grace_ledgers`.
+            let len = history.len();
+            let mut matched_valid = false;
+            let mut idx = 0;
+            while idx < len {
+                if let Some(entry) = history.get(idx) {
+                    if entry.root == parsed.revocation_root {
+                        // Determine the ledger at which this root was replaced by a newer root,
+                        // or its own activation ledger if it is the last entry.
+                        let reference_ledger = if idx + 1 < len {
+                            history
+                                .get(idx + 1)
+                                .map(|next| next.activation_ledger)
+                                .unwrap_or(entry.activation_ledger)
+                        } else {
+                            entry.activation_ledger
+                        };
+                        let age_since_activation =
+                            current_ledger.saturating_sub(entry.activation_ledger);
+                        let age_since_replacement = current_ledger.saturating_sub(reference_ledger);
+                        if grace_ledgers > 0
+                            && age_since_activation <= grace_ledgers
+                            && age_since_replacement <= grace_ledgers
+                        {
+                            matched_valid = true;
+                        }
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+
+            if !matched_valid {
+                panic_with_error!(&env, RegistryError::InvalidPublicInputs);
+            }
         }
 
         require_active_credential_root(&env, &parsed.credential_root);
 
-        let verifier: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Verifier)
-            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::VerifierNotSet));
-        require_verified_proof(
+        let verifier_ctx = VerifierContext::load(&env);
+        if verifier_ctx.has_nullifier(&env, &parsed.nullifier) {
+            panic_with_error!(&env, RegistryError::DuplicateNullifier);
+        }
+        let verifier = verifier_ctx.verifier(&env);
+        verifier_ctx.require_verified_proof(
             &env,
-            &verifier,
             CIRCUIT_VERSION_REVOCATION_WITNESS,
             public_inputs,
             proof,
         );
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::VerifierNullifier(verifier, parsed.nullifier.clone()), &true);
+        env.storage().persistent().set(
+            &DataKey::VerifierNullifier(verifier.clone(), parsed.nullifier.clone()),
+            &true,
+        );
 
         NonRevocationChecked {
             credential_root: parsed.credential_root,
@@ -4104,17 +6920,52 @@ impl HarpocratesRegistry {
     /// revoke the guardian role.
     pub fn set_guardian(env: Env, admin: Address, guardian: Address) {
         require_admin(&env, &admin);
+        let prev_guardian: Option<Address> = env.storage().persistent().get(&DataKey::Guardian);
         env.storage()
             .persistent()
             .set(&DataKey::Guardian, &guardian);
-        GuardianSet { guardian }.publish(&env);
+        GuardianSet {
+            guardian: guardian.clone(),
+        }
+        .publish(&env);
+        if let Some(ref prev) = prev_guardian {
+            if prev != &guardian {
+                record_authority_history(
+                    &env,
+                    prev,
+                    ROLE_GUARDIAN,
+                    TRANSITION_REVOKED,
+                    Some(admin.clone()),
+                    None,
+                );
+            }
+        }
+        record_authority_history(
+            &env,
+            &guardian,
+            ROLE_GUARDIAN,
+            TRANSITION_ADDED,
+            Some(admin),
+            None,
+        );
     }
 
     /// Remove the emergency-pause guardian role. Admin-only.
     pub fn clear_guardian(env: Env, admin: Address) {
         require_admin(&env, &admin);
+        let prev_guardian: Option<Address> = env.storage().persistent().get(&DataKey::Guardian);
         env.storage().persistent().remove(&DataKey::Guardian);
         GuardianCleared {}.publish(&env);
+        if let Some(ref g) = prev_guardian {
+            record_authority_history(
+                &env,
+                g,
+                ROLE_GUARDIAN,
+                TRANSITION_REVOKED,
+                Some(admin),
+                None,
+            );
+        }
     }
 
     /// The currently configured guardian, if any.
@@ -4301,6 +7152,83 @@ impl HarpocratesRegistry {
     }
 
     // -----------------------------------------------------------------------
+    // Proof statement compatibility descriptor
+    // -----------------------------------------------------------------------
+
+    /// Return the bounded proof statement compatibility descriptor for this
+    /// registry deployment.
+    ///
+    /// Read-only, side-effect free, and bounded: describes the accepted schema
+    /// selectors, verifier-input codec versions, active circuit-version window,
+    /// proof-blob size window, and supported critical-field bitmasks. Safe to
+    /// call without authentication and while any registration domain is paused.
+    /// No private witness values, nullifiers, or media commitments are surfaced.
+    pub fn get_proof_stmt_compatibility(env: Env) -> ProofStatementCompatibilityDescriptor {
+        let (min_circuit_version, max_circuit_version) = get_verifier_circuit_versions_raw(&env);
+        let mut schemas: SorobanVec<ProofStatementSchemaDescriptor> = SorobanVec::new(&env);
+        for entry in verifier_inputs::SUPPORTED_SCHEMAS.iter() {
+            schemas.push_back(ProofStatementSchemaDescriptor {
+                schema_id: entry.schema_id,
+                verifier_input_version: entry.verifier_input_version,
+                circuit_version: entry.circuit_version,
+                public_inputs_len: entry.public_inputs_len,
+                supported_critical_fields: entry.supported_critical_fields,
+            });
+        }
+
+        ProofStatementCompatibilityDescriptor {
+            descriptor_version: verifier_inputs::COMPATIBILITY_DESCRIPTOR_VERSION,
+            min_verifier_input_version: verifier_inputs::MIN_VERIFIER_INPUT_VERSION,
+            max_verifier_input_version: verifier_inputs::MAX_VERIFIER_INPUT_VERSION,
+            min_circuit_version,
+            max_circuit_version,
+            min_proof_bytes: verifier_inputs::MIN_PROOF_BYTES,
+            max_proof_bytes: verifier_inputs::MAX_PROOF_BYTES,
+            supported_critical_fields: verifier_inputs::CRITICAL_FIELDS_ALL_SUPPORTED,
+            fail_closed_unknown_critical: true,
+            schemas,
+        }
+    }
+
+    /// Fail-closed pre-flight check for a proof statement's schema selector,
+    /// verifier-input codec version, active circuit-version window, and
+    /// required critical-field bitmask.
+    ///
+    /// Returns [`verifier_inputs::ACCEPTED_CODE`] (`0`) when compatible, or
+    /// the stable [`RejectCode::as_code`] value otherwise:
+    /// - [`RejectCode::UnknownSchema`] (`9`) for unknown `schema_id`
+    /// - [`RejectCode::VersionMismatch`] (`10`) for mismatched
+    ///   `verifier_input_version` or a schema whose circuit version falls
+    ///   outside the active verifier's circuit-version window
+    /// - [`RejectCode::UnsupportedCriticalField`] (`11`) when any bit in
+    ///   `required_critical_fields` is not supported by the selected schema
+    ///   (fail-closed on unknown or cross-schema critical fields)
+    pub fn check_proof_stmt_compatibility(
+        env: Env,
+        schema_id: u32,
+        verifier_input_version: u32,
+        required_critical_fields: u32,
+    ) -> u32 {
+        let entry = match verifier_inputs::check_statement_compatibility(
+            schema_id,
+            verifier_input_version,
+            required_critical_fields,
+        ) {
+            Ok(entry) => entry,
+            Err(code) => return code.as_code(),
+        };
+
+        let (min_circuit_version, max_circuit_version) = get_verifier_circuit_versions_raw(&env);
+        if entry.circuit_version < min_circuit_version
+            || entry.circuit_version > max_circuit_version
+        {
+            return RejectCode::VersionMismatch.as_code();
+        }
+
+        verifier_inputs::ACCEPTED_CODE
+    }
+
+    // -----------------------------------------------------------------------
     // Schema management (issuer-certified attribute schemas)
     // -----------------------------------------------------------------------
 
@@ -4319,11 +7247,11 @@ impl HarpocratesRegistry {
             .persistent()
             .has(&DataKey::Schema(schema_hash.clone()))
         {
-            panic_with_error!(&env, RegistryError::DuplicateProof);
+            panic_with_error!(&env, RegistryError::DuplicateSchema);
         }
 
-        if attribute_count == 0 || attribute_count > 16 {
-            panic_with_error!(&env, RegistryError::InvalidPublicInputs);
+        if version == 0 || attribute_count == 0 || attribute_count > 16 {
+            panic_with_error!(&env, RegistryError::InvalidSchemaParameters);
         }
 
         let created_at = env.ledger().timestamp();
@@ -4358,6 +7286,20 @@ impl HarpocratesRegistry {
         SchemaDeprecated { schema_hash }.publish(&env);
     }
 
+    pub fn reactivate_schema(env: Env, admin: Address, schema_hash: BytesN<32>) {
+        require_admin(&env, &admin);
+
+        let mut record = get_schema_record(&env, &schema_hash);
+        if record.active {
+            panic_with_error!(&env, RegistryError::SchemaAlreadyActive);
+        }
+        record.active = true;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Schema(schema_hash.clone()), &record);
+        SchemaReactivated { schema_hash }.publish(&env);
+    }
+
     pub fn get_schema(env: Env, schema_hash: BytesN<32>) -> Option<SchemaRecord> {
         env.storage()
             .persistent()
@@ -4390,22 +7332,22 @@ impl HarpocratesRegistry {
 
         require_active_credential_root(&env, &parsed.credential_root);
 
-        let verifier: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Verifier)
-            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::VerifierNotSet));
-        require_verified_proof(
+        let verifier_ctx = VerifierContext::load(&env);
+        if verifier_ctx.has_nullifier(&env, &parsed.nullifier) {
+            panic_with_error!(&env, RegistryError::DuplicateNullifier);
+        }
+        let verifier = verifier_ctx.verifier(&env);
+        verifier_ctx.require_verified_proof(
             &env,
-            &verifier,
             CIRCUIT_VERSION_SELECTIVE_DISCLOSURE,
             public_inputs,
             proof,
         );
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::VerifierNullifier(verifier, parsed.nullifier.clone()), &true);
+        env.storage().persistent().set(
+            &DataKey::VerifierNullifier(verifier.clone(), parsed.nullifier.clone()),
+            &true,
+        );
 
         SelectiveDisclosureVerified {
             schema_hash: parsed.schema_hash,
@@ -4488,7 +7430,11 @@ impl HarpocratesRegistry {
         let next_cursor = if idx < slot_len {
             // Check whether any remaining slot is populated.
             let has_more = slots[idx as usize..].iter().any(|s| s.is_some());
-            if has_more { Some(idx) } else { None }
+            if has_more {
+                Some(idx)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -4499,7 +7445,6 @@ impl HarpocratesRegistry {
             total_populated,
         }
     }
-}
 
     // -----------------------------------------------------------------------
     // Dispute / correction state machine (#dispute)
@@ -4573,19 +7518,23 @@ impl HarpocratesRegistry {
         }
 
         // 4. Reporter cooldown (keyed by the privacy-safe reporter_hash).
+        // Uses temporary storage so entries do not consume persistent rent unnecessarily
+        // and are automatically reclaimed after the cooldown window.
         let cooldown_key = DataKey::ReporterCooldown(reporter_hash.clone());
-        let last_open: u64 = env
-            .storage()
-            .persistent()
-            .get(&cooldown_key)
-            .unwrap_or(0u64);
+        let last_open: u64 = env.storage().temporary().get(&cooldown_key).unwrap_or(0u64);
         let now = env.ledger().timestamp();
         if last_open > 0 && now.saturating_sub(last_open) < REPORTER_COOLDOWN_SECS {
             panic_with_error!(&env, RegistryError::ReporterOnCooldown);
         }
 
-        // 5. Persist cooldown timestamp.
-        env.storage().persistent().set(&cooldown_key, &now);
+        // 5. Store cooldown timestamp in temporary storage with TTL matching the cooldown window.
+        env.storage().temporary().set(&cooldown_key, &now);
+        const REPORTER_COOLDOWN_LEDGERS: u32 = (REPORTER_COOLDOWN_SECS / 5) as u32;
+        env.storage().temporary().extend_ttl(
+            &cooldown_key,
+            REPORTER_COOLDOWN_LEDGERS,
+            REPORTER_COOLDOWN_LEDGERS,
+        );
 
         // 6. Compute deadlines.
         let respond_deadline = now.saturating_add(RESPOND_DEADLINE_SECS);
@@ -4606,18 +7555,32 @@ impl HarpocratesRegistry {
             resolved_at: 0,
             superseded_by: None,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(dispute_id.clone()), &record);
+        let dispute_key = DataKey::Dispute(dispute_id.clone());
+        env.storage().persistent().set(&dispute_key, &record);
+        env.storage().persistent().extend_ttl(
+            &dispute_key,
+            BUMP_THRESHOLD_LEDGERS,
+            BUMP_TARGET_LEDGERS,
+        );
 
         // 8. Increment open-dispute counters (per proof and per reporter).
-        env.storage().persistent().set(
-            &DataKey::ProofOpenDisputeCount(proof_id.clone()),
-            &(open_count + 1),
+        let proof_dispute_count_key = DataKey::ProofOpenDisputeCount(proof_id.clone());
+        env.storage()
+            .persistent()
+            .set(&proof_dispute_count_key, &(open_count + 1));
+        env.storage().persistent().extend_ttl(
+            &proof_dispute_count_key,
+            BUMP_THRESHOLD_LEDGERS,
+            BUMP_TARGET_LEDGERS,
         );
         env.storage()
             .persistent()
             .set(&reporter_count_key, &(reporter_open_count + 1));
+        env.storage().persistent().extend_ttl(
+            &reporter_count_key,
+            BUMP_THRESHOLD_LEDGERS,
+            BUMP_TARGET_LEDGERS,
+        );
 
         // 8b. Append dispute to per-proof dispute index.
         append_proof_dispute(&env, &proof_id, &dispute_id);
@@ -4696,9 +7659,22 @@ impl HarpocratesRegistry {
         record.response_commitment = Some(response_commitment.clone());
         record.resolve_deadline = now.saturating_add(RESOLVE_DEADLINE_SECS);
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(dispute_id.clone()), &record);
+        let dispute_key = DataKey::Dispute(dispute_id.clone());
+        env.storage().persistent().set(&dispute_key, &record);
+        env.storage().persistent().extend_ttl(
+            &dispute_key,
+            BUMP_THRESHOLD_LEDGERS,
+            BUMP_TARGET_LEDGERS,
+        );
+
+        let proof_dispute_count_key = DataKey::ProofOpenDisputeCount(record.proof_id.clone());
+        if env.storage().persistent().has(&proof_dispute_count_key) {
+            env.storage().persistent().extend_ttl(
+                &proof_dispute_count_key,
+                BUMP_THRESHOLD_LEDGERS,
+                BUMP_TARGET_LEDGERS,
+            );
+        }
 
         DisputeResponded {
             dispute_id,
@@ -4740,9 +7716,13 @@ impl HarpocratesRegistry {
         record.status = DisputeStatus::Resolved;
         record.resolved_at = now;
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(dispute_id.clone()), &record);
+        let dispute_key = DataKey::Dispute(dispute_id.clone());
+        env.storage().persistent().set(&dispute_key, &record);
+        env.storage().persistent().extend_ttl(
+            &dispute_key,
+            BUMP_THRESHOLD_LEDGERS,
+            BUMP_TARGET_LEDGERS,
+        );
 
         // Decrement open-dispute counters (per proof and per reporter).
         decrement_open_dispute_count(&env, &record.proof_id);
@@ -4779,9 +7759,13 @@ impl HarpocratesRegistry {
         record.status = DisputeStatus::Dismissed;
         record.resolved_at = now;
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(dispute_id.clone()), &record);
+        let dispute_key = DataKey::Dispute(dispute_id.clone());
+        env.storage().persistent().set(&dispute_key, &record);
+        env.storage().persistent().extend_ttl(
+            &dispute_key,
+            BUMP_THRESHOLD_LEDGERS,
+            BUMP_TARGET_LEDGERS,
+        );
 
         // Decrement open-dispute counters (per proof and per reporter).
         decrement_open_dispute_count(&env, &record.proof_id);
@@ -4850,9 +7834,13 @@ impl HarpocratesRegistry {
         record.superseded_by = Some(superseding_proof_id.clone());
         record.resolved_at = now;
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(dispute_id.clone()), &record);
+        let dispute_key = DataKey::Dispute(dispute_id.clone());
+        env.storage().persistent().set(&dispute_key, &record);
+        env.storage().persistent().extend_ttl(
+            &dispute_key,
+            BUMP_THRESHOLD_LEDGERS,
+            BUMP_TARGET_LEDGERS,
+        );
 
         // Record the reverse supersession direction for cycle detection.
         record_supersession_direction(&env, &record.proof_id, &superseding_proof_id);
@@ -4874,17 +7862,37 @@ impl HarpocratesRegistry {
 
     /// Retrieve a dispute record by its dispute_id.
     pub fn get_dispute(env: Env, dispute_id: BytesN<32>) -> Option<DisputeRecord> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Dispute(dispute_id))
+        let key = DataKey::Dispute(dispute_id);
+        let record: Option<DisputeRecord> = env.storage().persistent().get(&key);
+        if let Some(ref rec) = record {
+            env.storage().persistent().extend_ttl(
+                &key,
+                BUMP_THRESHOLD_LEDGERS,
+                BUMP_TARGET_LEDGERS,
+            );
+            let count_key = DataKey::ProofOpenDisputeCount(rec.proof_id.clone());
+            if env.storage().persistent().has(&count_key) {
+                env.storage().persistent().extend_ttl(
+                    &count_key,
+                    BUMP_THRESHOLD_LEDGERS,
+                    BUMP_TARGET_LEDGERS,
+                );
+            }
+        }
+        record
     }
 
     /// Return the number of currently Open disputes for a given proof.
     pub fn get_open_dispute_count(env: Env, proof_id: BytesN<32>) -> u32 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::ProofOpenDisputeCount(proof_id))
-            .unwrap_or(0u32)
+        let key = DataKey::ProofOpenDisputeCount(proof_id);
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                BUMP_THRESHOLD_LEDGERS,
+                BUMP_TARGET_LEDGERS,
+            );
+        }
+        env.storage().persistent().get(&key).unwrap_or(0u32)
     }
 
     /// Return the number of currently open (non-terminal) disputes opened by
@@ -4915,7 +7923,7 @@ impl HarpocratesRegistry {
         proof_id: BytesN<32>,
         cursor: u32,
         limit: u32,
-    ) -> SorobanVec<BytesN<32>> {
+    ) -> Vec<BytesN<32>> {
         let total: u32 = env
             .storage()
             .persistent()
@@ -4961,6 +7969,778 @@ impl HarpocratesRegistry {
         disputes
     }
 
+    // -----------------------------------------------------------------------
+    // Role inspection (#roles)
+    // -----------------------------------------------------------------------
+
+    /// Read-only check whether `addr` currently holds registry administrator authority.
+    pub fn is_admin(env: Env, addr: Address) -> bool {
+        let admin: Option<Address> = env.storage().persistent().get(&DataKey::Admin);
+        admin.as_ref() == Some(&addr)
+    }
+
+    /// Read-only check whether `addr` currently holds active issuer authority.
+    ///
+    /// Admin and active issuer roles are disjoint: even if a legacy V1 record
+    /// exists on the current admin address before `upgrade_storage` runs, it
+    /// cannot exercise issuer authority.
+    pub fn is_issuer(env: Env, addr: Address) -> bool {
+        let admin: Option<Address> = env.storage().persistent().get(&DataKey::Admin);
+        if admin.as_ref() == Some(&addr) {
+            return false;
+        }
+        env.storage()
+            .persistent()
+            .get::<DataKey, IssuerRecord>(&DataKey::Issuer(addr))
+            .map(|r| r.active)
+            .unwrap_or(false)
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-issuer / per-source registration quotas (#806)
+    // -----------------------------------------------------------------------
+
+    /// Configure or clear the per-window registration quota for `issuer` (or
+    /// Tier 2 source key). Passing `0` for `max_registrations` or `window_secs`
+    /// clears the quota and any accrued counter, restoring unlimited capacity.
+    pub fn set_issuer_quota(
+        env: Env,
+        admin: Address,
+        issuer: Address,
+        max_registrations: u32,
+        window_secs: u64,
+    ) {
+        require_admin(&env, &admin);
+
+        let quota_key = DataKey::IssuerQuota(issuer.clone());
+        let usage_key = DataKey::IssuerQuotaUsage(issuer.clone());
+        if max_registrations == 0 || window_secs == 0 {
+            env.storage().persistent().remove(&quota_key);
+            env.storage().persistent().remove(&usage_key);
+            IssuerQuotaSet {
+                issuer,
+                max_registrations: 0,
+                window_secs: 0,
+                set_by: admin,
+            }
+            .publish(&env);
+            return;
+        }
+
+        env.storage().persistent().set(
+            &quota_key,
+            &IssuerQuotaRecord {
+                max_registrations,
+                window_secs,
+            },
+        );
+        IssuerQuotaSet {
+            issuer,
+            max_registrations,
+            window_secs,
+            set_by: admin,
+        }
+        .publish(&env);
+    }
+
+    /// Return the configured registration quota for `issuer`, if any.
+    pub fn get_issuer_quota(env: Env, issuer: Address) -> Option<IssuerQuotaRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::IssuerQuota(issuer))
+    }
+
+    /// Return the current window-bucket usage for `issuer`.
+    ///
+    /// Automatically resolves ledger-time window rollover so callers see `count == 0`
+    /// for a fresh bucket without requiring an admin reset transaction.
+    pub fn get_issuer_quota_usage(env: Env, issuer: Address) -> IssuerQuotaUsage {
+        let Some(quota) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, IssuerQuotaRecord>(&DataKey::IssuerQuota(issuer.clone()))
+        else {
+            return IssuerQuotaUsage {
+                bucket: 0,
+                count: 0,
+            };
+        };
+        if quota.max_registrations == 0 || quota.window_secs == 0 {
+            return IssuerQuotaUsage {
+                bucket: 0,
+                count: 0,
+            };
+        }
+        let bucket = issuer_quota_bucket(&env, quota.window_secs);
+        match env
+            .storage()
+            .persistent()
+            .get::<DataKey, IssuerQuotaUsage>(&DataKey::IssuerQuotaUsage(issuer))
+        {
+            Some(usage) if usage.bucket == bucket => usage,
+            _ => IssuerQuotaUsage { bucket, count: 0 },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Signed verification receipt digest commitments (#337)
+    // -----------------------------------------------------------------------
+
+    /// Register or reactivate an uncompressed SEC-1 P-256 receipt-signing public key.
+    pub fn add_receipt_signer(
+        env: Env,
+        admin: Address,
+        public_key: BytesN<65>,
+    ) -> ReceiptSignerRecord {
+        require_admin(&env, &admin);
+
+        let signer_key = DataKey::ReceiptSigner(public_key.clone());
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, ReceiptSignerRecord>(&signer_key)
+        {
+            if existing.active {
+                return existing;
+            }
+        }
+
+        let active_count = receipt_signer_count(&env);
+        if active_count >= MAX_RECEIPT_SIGNERS {
+            panic_with_error!(&env, RegistryError::ReceiptSignersSaturated);
+        }
+
+        let now = env.ledger().timestamp();
+        let record = ReceiptSignerRecord {
+            public_key: public_key.clone(),
+            active: true,
+            added_at: now,
+            revoked_at: 0,
+        };
+        env.storage().persistent().set(&signer_key, &record);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ReceiptSignerCount, &(active_count + 1));
+
+        ReceiptSignerAdded {
+            public_key,
+            added_at: now,
+        }
+        .publish(&env);
+
+        record
+    }
+
+    /// Revoke an existing receipt-signing public key. Idempotent if already revoked.
+    pub fn revoke_receipt_signer(
+        env: Env,
+        admin: Address,
+        public_key: BytesN<65>,
+    ) -> ReceiptSignerRecord {
+        require_admin(&env, &admin);
+
+        let signer_key = DataKey::ReceiptSigner(public_key.clone());
+        let mut record: ReceiptSignerRecord = env
+            .storage()
+            .persistent()
+            .get(&signer_key)
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::UnknownReceiptSigner));
+
+        if !record.active {
+            return record;
+        }
+
+        let now = env.ledger().timestamp();
+        record.active = false;
+        record.revoked_at = now;
+        env.storage().persistent().set(&signer_key, &record);
+
+        let active_count = receipt_signer_count(&env);
+        env.storage().persistent().set(
+            &DataKey::ReceiptSignerCount,
+            &active_count.saturating_sub(1),
+        );
+
+        ReceiptSignerRevocation {
+            public_key,
+            revoked_at: now,
+        }
+        .publish(&env);
+
+        record
+    }
+
+    /// Inspect a receipt-signing public key record, if ever registered.
+    pub fn get_receipt_signer(env: Env, public_key: BytesN<65>) -> Option<ReceiptSignerRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ReceiptSigner(public_key))
+    }
+
+    /// Anchor a signed verification receipt digest for `proof_id`.
+    ///
+    /// Idempotent when retried with the exact committed `receipt_digest`.
+    pub fn commit_receipt_digest(
+        env: Env,
+        caller: Address,
+        proof_id: BytesN<32>,
+        receipt_digest: BytesN<32>,
+        public_key: BytesN<65>,
+        signature: BytesN<64>,
+    ) -> ReceiptCommitmentRecord {
+        caller.require_auth();
+
+        let proof: ProofRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Proof(proof_id.clone()))
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::ReceiptProofNotFound));
+
+        require_receipt_actor(&env, &caller, &proof);
+
+        let commit_key = DataKey::ReceiptCommitment(proof_id.clone());
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, ReceiptCommitmentRecord>(&commit_key)
+        {
+            if existing.receipt_digest == receipt_digest {
+                return existing;
+            }
+            panic_with_error!(&env, RegistryError::ReceiptAlreadyCommitted);
+        }
+
+        if Self::get_proof_status(env.clone(), proof_id.clone()) != ProofVerificationStatus::Valid {
+            panic_with_error!(&env, RegistryError::ReceiptProofNotActive);
+        }
+
+        if receipt_digest == BytesN::from_array(&env, &[0u8; 32]) {
+            panic_with_error!(&env, RegistryError::InvalidReceiptDigest);
+        }
+
+        let signer: ReceiptSignerRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ReceiptSigner(public_key.clone()))
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::UnknownReceiptSigner));
+        if !signer.active {
+            panic_with_error!(&env, RegistryError::RevokedReceiptSigner);
+        }
+
+        let msg_digest = receipt_attestation_digest(&env, &proof_id, &receipt_digest);
+        env.crypto()
+            .secp256r1_verify(&public_key, &msg_digest, &signature);
+
+        let committed_at = env.ledger().timestamp();
+        let record = ReceiptCommitmentRecord {
+            proof_id: proof_id.clone(),
+            receipt_digest: receipt_digest.clone(),
+            tier: proof.tier,
+            public_key: public_key.clone(),
+            committed_by: caller,
+            committed_at,
+        };
+        env.storage().persistent().set(&commit_key, &record);
+
+        ReceiptDigestCommitted {
+            proof_id,
+            receipt_digest,
+            tier: proof.tier,
+            public_key,
+            committed_at,
+        }
+        .publish(&env);
+
+        record
+    }
+
+    /// Return the committed receipt digest record for `proof_id`, if any.
+    pub fn get_receipt_commitment(
+        env: Env,
+        proof_id: BytesN<32>,
+    ) -> Option<ReceiptCommitmentRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ReceiptCommitment(proof_id))
+    }
+
+    /// Return the crate package version string.
+    pub fn version(env: Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Extend the contract instance storage TTL and emit `InstanceTTLMaintained`.
+    pub fn extend_instance_ttl(env: Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(BUMP_THRESHOLD_LEDGERS, BUMP_TARGET_LEDGERS);
+        InstanceTTLMaintained.publish(&env);
+    }
+
+    /// Extend persistent storage TTLs for a bounded batch (`1..=50`) of keys.
+    pub fn extend_persistent_ttls(env: Env, keys: Vec<DataKey>) {
+        if keys.is_empty() || keys.len() > 50 {
+            panic_with_error!(&env, RegistryError::ListLimitExceeded);
+        }
+        for key in keys.iter() {
+            if env.storage().persistent().has(&key) {
+                env.storage().persistent().extend_ttl(
+                    &key,
+                    BUMP_THRESHOLD_LEDGERS,
+                    BUMP_TARGET_LEDGERS,
+                );
+            }
+        }
+        TTLMaintained { count: keys.len() }.publish(&env);
+    }
+
+    /// Create a new versioned threshold seal policy and cancel any prior active policy (#124).
+    pub fn create_seal_policy(
+        env: Env,
+        admin: Address,
+        required_approvals: u32,
+        max_signers: u32,
+        approval_ttl: u64,
+        expires_at: u64,
+    ) -> u32 {
+        require_admin(&env, &admin);
+        if max_signers > MAX_SIGNERS {
+            panic_with_error!(&env, RegistryError::SealSignerSetTooLarge);
+        }
+        if required_approvals == 0 || max_signers == 0 || required_approvals > max_signers {
+            panic_with_error!(&env, RegistryError::InvalidSealThreshold);
+        }
+
+        let resolved_ttl = if approval_ttl == 0 {
+            DEFAULT_APPROVAL_TTL_SECS
+        } else {
+            approval_ttl
+        };
+
+        if let Some(prev_ver) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, u32>(&DataKey::ActiveSealPolicyVersion)
+        {
+            if let Some(mut prev_policy) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, SealPolicy>(&DataKey::SealPolicy(prev_ver))
+            {
+                prev_policy.status = STATUS_POLICY_CANCELLED;
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::SealPolicy(prev_ver), &prev_policy);
+            }
+        }
+
+        let seq: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SealPolicySeq)
+            .unwrap_or(0);
+        let version = seq.saturating_add(1);
+        env.storage()
+            .persistent()
+            .set(&DataKey::SealPolicySeq, &version);
+
+        let policy = SealPolicy {
+            version,
+            required_approvals,
+            max_signers,
+            approval_ttl: resolved_ttl,
+            expires_at,
+            status: STATUS_POLICY_ACTIVE,
+            created_at: env.ledger().timestamp(),
+            signers: Vec::new(&env),
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::SealPolicy(version), &policy);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ActiveSealPolicyVersion, &version);
+
+        SealPolicyCreated {
+            version,
+            required_approvals,
+            max_signers,
+            approval_ttl: resolved_ttl,
+            expires_at,
+        }
+        .publish(&env);
+
+        version
+    }
+
+    /// Return a threshold seal policy by version number (#124).
+    pub fn get_seal_policy_by_version(env: Env, version: u32) -> Option<SealPolicy> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SealPolicy(version))
+    }
+
+    /// Return the currently active, unexpired threshold seal policy (#124).
+    pub fn get_active_seal_policy(env: Env) -> Option<SealPolicy> {
+        let ver: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ActiveSealPolicyVersion)?;
+        let policy: SealPolicy = env.storage().persistent().get(&DataKey::SealPolicy(ver))?;
+        if policy.status != STATUS_POLICY_ACTIVE {
+            return None;
+        }
+        if policy.expires_at > 0 && env.ledger().timestamp() > policy.expires_at {
+            return None;
+        }
+        Some(policy)
+    }
+
+    /// Add an active issuer to a threshold seal policy's signer set (#124).
+    pub fn add_seal_policy_signer(env: Env, admin: Address, version: u32, signer: Address) {
+        require_admin(&env, &admin);
+        let mut policy: SealPolicy = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SealPolicy(version))
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::SealPolicyCancelled));
+        if policy.status != STATUS_POLICY_ACTIVE
+            || (policy.expires_at > 0 && env.ledger().timestamp() > policy.expires_at)
+        {
+            panic_with_error!(&env, RegistryError::SealPolicyCancelled);
+        }
+
+        let issuer_rec = get_issuer_record(&env, &signer);
+        if !issuer_rec.active {
+            panic_with_error!(&env, RegistryError::UnknownIssuer);
+        }
+        require_issuer_role_available(&env, &signer);
+
+        for existing in policy.signers.iter() {
+            if existing == signer {
+                return;
+            }
+        }
+        if policy.signers.len() >= policy.max_signers {
+            panic_with_error!(&env, RegistryError::SealSignerSetTooLarge);
+        }
+
+        policy.signers.push_back(signer);
+        env.storage()
+            .persistent()
+            .set(&DataKey::SealPolicy(version), &policy);
+    }
+
+    /// Remove a signer from a threshold seal policy (#124).
+    pub fn remove_seal_policy_signer(env: Env, admin: Address, version: u32, signer: Address) {
+        require_admin(&env, &admin);
+        let mut policy: SealPolicy = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SealPolicy(version))
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::SealPolicyCancelled));
+
+        let mut updated = Vec::new(&env);
+        for existing in policy.signers.iter() {
+            if existing != signer {
+                updated.push_back(existing);
+            }
+        }
+        policy.signers = updated;
+        env.storage()
+            .persistent()
+            .set(&DataKey::SealPolicy(version), &policy);
+    }
+
+    /// Cancel a threshold seal policy (#124).
+    pub fn cancel_seal_policy(env: Env, admin: Address, version: u32) {
+        require_admin(&env, &admin);
+        let mut policy: SealPolicy = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SealPolicy(version))
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::SealPolicyCancelled));
+        policy.status = STATUS_POLICY_CANCELLED;
+        env.storage()
+            .persistent()
+            .set(&DataKey::SealPolicy(version), &policy);
+        if env
+            .storage()
+            .persistent()
+            .get::<DataKey, u32>(&DataKey::ActiveSealPolicyVersion)
+            == Some(version)
+        {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ActiveSealPolicyVersion);
+        }
+        SealPolicyCancelledEvent { version }.publish(&env);
+    }
+
+    /// Record an authorized signer's approval for a threshold seal and finalize if met (#124).
+    pub fn approve_seal(
+        env: Env,
+        signer: Address,
+        proof_id: BytesN<32>,
+        video_hash: BytesN<32>,
+        metadata_hash: BytesN<32>,
+    ) -> bool {
+        require_initialized(&env);
+        require_domain_unpaused(&env, PAUSE_DOMAIN_TIER3_REGISTRATION);
+        signer.require_auth();
+
+        let policy = Self::get_active_seal_policy(env.clone())
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::NoActiveSealPolicy));
+        let now = env.ledger().timestamp();
+
+        let approval_key = DataKey::SealApproval(proof_id.clone(), signer.clone());
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, SealApproval>(&approval_key)
+        {
+            if existing.policy_version == policy.version
+                && now < existing.expires_at
+                && existing.video_hash == video_hash
+                && existing.metadata_hash == metadata_hash
+            {
+                return false;
+            }
+        }
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Proof(proof_id.clone()))
+        {
+            panic_with_error!(&env, RegistryError::SealAlreadyFinalized);
+        }
+
+        let mut in_policy = false;
+        for s in policy.signers.iter() {
+            if s == signer {
+                in_policy = true;
+                break;
+            }
+        }
+        if !in_policy {
+            panic_with_error!(&env, RegistryError::UnknownPolicySigner);
+        }
+
+        let issuer_rec = get_issuer_record(&env, &signer);
+        if !issuer_rec.active {
+            panic_with_error!(&env, RegistryError::UnknownIssuer);
+        }
+        require_issuer_role_available(&env, &signer);
+
+        let expires_at = now.saturating_add(policy.approval_ttl);
+        let approval = SealApproval {
+            proof_id: proof_id.clone(),
+            video_hash: video_hash.clone(),
+            metadata_hash: metadata_hash.clone(),
+            signer: signer.clone(),
+            policy_version: policy.version,
+            approved_at: now,
+            expires_at,
+        };
+        env.storage().persistent().set(&approval_key, &approval);
+        SealApprovalRecorded {
+            proof_id: proof_id.clone(),
+            signer: signer.clone(),
+            policy_version: policy.version,
+            expires_at,
+        }
+        .publish(&env);
+
+        let valid_signers = collect_valid_seal_signers(
+            &env,
+            &policy,
+            &proof_id,
+            Some((&video_hash, &metadata_hash)),
+        );
+        if valid_signers.len() >= policy.required_approvals {
+            finalize_threshold_seal(
+                &env,
+                &policy,
+                &proof_id,
+                &video_hash,
+                &metadata_hash,
+                &valid_signers,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Explicitly finalize a threshold seal once valid approvals meet the policy threshold (#124).
+    pub fn finalize_seal(
+        env: Env,
+        proof_id: BytesN<32>,
+        video_hash: BytesN<32>,
+        metadata_hash: BytesN<32>,
+    ) -> ProofRecord {
+        require_initialized(&env);
+        require_domain_unpaused(&env, PAUSE_DOMAIN_TIER3_REGISTRATION);
+
+        if env
+            .storage()
+            .persistent()
+            .get::<DataKey, bool>(&DataKey::SealExplicitFinalized(proof_id.clone()))
+            .unwrap_or(false)
+        {
+            panic_with_error!(&env, RegistryError::SealAlreadyFinalized);
+        }
+
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, ProofRecord>(&DataKey::Proof(proof_id.clone()))
+        {
+            if !env
+                .storage()
+                .persistent()
+                .has(&DataKey::SealSigners(proof_id.clone()))
+                || existing.video_hash != video_hash
+                || existing.metadata_hash != metadata_hash
+            {
+                panic_with_error!(&env, RegistryError::SealAlreadyFinalized);
+            }
+            env.storage()
+                .persistent()
+                .set(&DataKey::SealExplicitFinalized(proof_id), &true);
+            return existing;
+        }
+
+        let policy = Self::get_active_seal_policy(env.clone())
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::NoActiveSealPolicy));
+        let valid_signers = collect_valid_seal_signers(
+            &env,
+            &policy,
+            &proof_id,
+            Some((&video_hash, &metadata_hash)),
+        );
+        if valid_signers.len() < policy.required_approvals {
+            panic_with_error!(&env, RegistryError::SealThresholdNotMet);
+        }
+
+        let record = finalize_threshold_seal(
+            &env,
+            &policy,
+            &proof_id,
+            &video_hash,
+            &metadata_hash,
+            &valid_signers,
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::SealExplicitFinalized(proof_id), &true);
+        record
+    }
+
+    /// Return a signer's approval record for `proof_id`, if any (#124).
+    pub fn get_seal_approval(
+        env: Env,
+        proof_id: BytesN<32>,
+        signer: Address,
+    ) -> Option<SealApproval> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SealApproval(proof_id, signer))
+    }
+
+    /// Return the count of currently valid, unexpired approvals from active signers (#124).
+    pub fn get_seal_approval_count(env: Env, proof_id: BytesN<32>) -> u32 {
+        let Some(policy) = Self::get_active_seal_policy(env.clone()) else {
+            return 0;
+        };
+        collect_valid_seal_signers(&env, &policy, &proof_id, None).len()
+    }
+}
+
+pub fn version(env: Env) -> soroban_sdk::String {
+    HarpocratesRegistry::version(env)
+}
+
+fn collect_valid_seal_signers(
+    env: &Env,
+    policy: &SealPolicy,
+    proof_id: &BytesN<32>,
+    expected_hashes: Option<(&BytesN<32>, &BytesN<32>)>,
+) -> Vec<Address> {
+    let now = env.ledger().timestamp();
+    let mut valid = Vec::new(env);
+    for signer in policy.signers.iter() {
+        let active_issuer = env
+            .storage()
+            .persistent()
+            .get::<DataKey, IssuerRecord>(&DataKey::Issuer(signer.clone()))
+            .map(|r| r.active)
+            .unwrap_or(false);
+        if !active_issuer {
+            continue;
+        }
+        if let Some(approval) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, SealApproval>(&DataKey::SealApproval(proof_id.clone(), signer.clone()))
+        {
+            if approval.policy_version != policy.version || now >= approval.expires_at {
+                continue;
+            }
+            if let Some((vh, mh)) = expected_hashes {
+                if &approval.video_hash != vh || &approval.metadata_hash != mh {
+                    continue;
+                }
+            }
+            valid.push_back(signer);
+        }
+    }
+    valid
+}
+
+fn finalize_threshold_seal(
+    env: &Env,
+    policy: &SealPolicy,
+    proof_id: &BytesN<32>,
+    video_hash: &BytesN<32>,
+    metadata_hash: &BytesN<32>,
+    valid_signers: &Vec<Address>,
+) -> ProofRecord {
+    require_unique(env, proof_id, video_hash);
+    let lead_issuer = valid_signers.get(0);
+    let now = env.ledger().timestamp();
+    let record = ProofRecord {
+        video_hash: video_hash.clone(),
+        metadata_hash: metadata_hash.clone(),
+        tier: TIER_PUBLIC_SEAL,
+        status: STATUS_REGISTERED,
+        created_at: now,
+        expires_at: compute_expires_at(env),
+        source: None,
+        issuer: lead_issuer.clone(),
+        nullifier: None,
+        batch_size: 0,
+    };
+    let stored = save_record(env, proof_id, record, lead_issuer);
+    env.storage()
+        .persistent()
+        .set(&DataKey::SealSigners(proof_id.clone()), valid_signers);
+    SealFinalized {
+        proof_id: proof_id.clone(),
+        policy_version: policy.version,
+        approval_count: valid_signers.len(),
+    }
+    .publish(env);
+    stored
+}
+
+fn require_initialized(env: &Env) {
+    if !env.storage().persistent().has(&DataKey::Admin) {
+        panic_with_error!(env, RegistryError::NotInitialized);
+    }
+}
+
 fn require_admin(env: &Env, candidate: &Address) {
     let admin: Option<Address> = env.storage().persistent().get(&DataKey::Admin);
     let admin = admin.unwrap_or_else(|| panic_with_error!(env, RegistryError::NotInitialized));
@@ -4988,19 +8768,39 @@ fn require_issuer_role_available(env: &Env, issuer: &Address) {
 /// Reject transferring admin authority to an address with active issuer
 /// authority. Revoked issuer records remain safe to transfer into and preserve
 /// the historical metadata returned by `get_issuer`.
+/// Returns `true` when `pending_admin` already holds the active invitation, so a
+/// re-proposal is preserved without side effects. Panics with `RoleConflict` when
+/// a different active nominee is queued for the current authority revision. An
+/// expired invitation can no longer be accepted and is treated as replaceable.
+fn admin_proposal_already_queued(
+    env: &Env,
+    pending_admin: &Address,
+    current_revision: u32,
+) -> bool {
+    let Some(existing) = HarpocratesRegistry::get_pending_admin(env.clone()) else {
+        return false;
+    };
+    if existing == *pending_admin {
+        return true;
+    }
+    let queued_revision: u32 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::PendingAdminRevision)
+        .unwrap_or(current_revision);
+    if queued_revision == current_revision {
+        panic_with_error!(env, RegistryError::RoleConflict);
+    }
+    false
+}
+
 fn require_admin_role_available(env: &Env, candidate: &Address) {
     require_issuer_role_available(env, candidate);
     let issuer_record: Option<IssuerRecord> = env
         .storage()
         .persistent()
         .get(&DataKey::Issuer(candidate.clone()));
-    if matches!(
-        issuer_record,
-        Some(IssuerRecord {
-            active: true,
-            ..
-        })
-    ) {
+    if matches!(issuer_record, Some(IssuerRecord { active: true, .. })) {
         panic_with_error!(env, RegistryError::RoleConflict);
     }
 }
@@ -5114,6 +8914,53 @@ fn delegation_count(env: &Env, grantor: &Address) -> u32 {
         .persistent()
         .get(&DataKey::DelegationCount(grantor.clone()))
         .unwrap_or(0)
+}
+
+/// Ledger-time window-bucket index for a quota of `window_secs` width.
+/// Integer division keeps buckets contiguous from the epoch, so a rollover
+/// is exactly `timestamp / window_secs` advancing by one.
+fn issuer_quota_bucket(env: &Env, window_secs: u64) -> u64 {
+    if window_secs == 0 {
+        return 0;
+    }
+    env.ledger().timestamp() / window_secs
+}
+
+/// Charge one registration against `subject`'s admin-set quota (#806).
+///
+/// No quota record means unlimited and costs one storage probe. Otherwise
+/// the stored `(bucket, count)` pair is rolled forward when the ledger has
+/// entered a new window bucket — the reset needs no admin transaction — and
+/// the count is incremented, or the call reverts with
+/// [`RegistryError::IssuerQuotaExhausted`]. A revert unwinds the increment,
+/// so a rejected registration never consumes quota.
+fn charge_issuer_quota(env: &Env, subject: &Address) {
+    let quota_key = DataKey::IssuerQuota(subject.clone());
+    let quota: Option<IssuerQuotaRecord> = env.storage().persistent().get(&quota_key);
+    let Some(quota) = quota else {
+        return;
+    };
+    // A zeroed record cannot be stored through `set_issuer_quota`, but treat
+    // one defensively as unlimited rather than dividing by zero below.
+    if quota.max_registrations == 0 || quota.window_secs == 0 {
+        return;
+    }
+
+    let bucket = issuer_quota_bucket(env, quota.window_secs);
+    let usage_key = DataKey::IssuerQuotaUsage(subject.clone());
+    let stored: Option<IssuerQuotaUsage> = env.storage().persistent().get(&usage_key);
+    let mut usage = match stored {
+        Some(usage) if usage.bucket == bucket => usage,
+        // A stale bucket (or one from an earlier, wider quota) is empty.
+        _ => IssuerQuotaUsage { bucket, count: 0 },
+    };
+
+    if usage.count >= quota.max_registrations {
+        panic_with_error!(env, RegistryError::IssuerQuotaExhausted);
+    }
+
+    usage.count += 1;
+    env.storage().persistent().set(&usage_key, &usage);
 }
 
 /// Require a live delegation from `grantor` to `delegate` carrying every bit of
@@ -5259,21 +9106,89 @@ fn get_issuer_record(env: &Env, issuer: &Address) -> IssuerRecord {
         .unwrap_or_else(|| panic_with_error!(env, RegistryError::UnknownIssuer))
 }
 
-fn get_credential_root_record(env: &Env, credential_root: &BytesN<32>) -> CredentialRootRecord {
+fn get_credential_root_record_opt(
+    env: &Env,
+    credential_root: &BytesN<32>,
+) -> Option<CredentialRootRecord> {
     let key_v2 = DataKey::CredentialRootV2(credential_root.clone());
     if let Some(record) = env.storage().persistent().get(&key_v2) {
-        return record;
+        return Some(record);
     }
     let key_v1 = DataKey::CredentialRoot(credential_root.clone());
-    if let Some(v1) = env.storage().persistent().get::<_, CredentialRootRecordV1>(&key_v1) {
-        return CredentialRootRecord {
+    if let Some(v1) = env
+        .storage()
+        .persistent()
+        .get::<_, CredentialRootRecordV1>(&key_v1)
+    {
+        return Some(CredentialRootRecord {
             metadata_hash: v1.metadata_hash,
-            status: if v1.active { STATUS_REGISTERED } else { STATUS_REVOKED },
+            status: if v1.active {
+                STATUS_REGISTERED
+            } else {
+                STATUS_REVOKED
+            },
             issued_at: v1.issued_at,
             expires_at: 0,
-        };
+        });
     }
-    panic_with_error!(env, RegistryError::UnknownCredentialRoot)
+    None
+}
+
+fn get_credential_root_record(env: &Env, credential_root: &BytesN<32>) -> CredentialRootRecord {
+    get_credential_root_record_opt(env, credential_root)
+        .unwrap_or_else(|| panic_with_error!(env, RegistryError::UnknownCredentialRoot))
+}
+
+fn index_credential_root(env: &Env, root: &BytesN<32>) -> bool {
+    let indexed_key = DataKey::CredentialRootIndexed(root.clone());
+    if env.storage().persistent().has(&indexed_key) {
+        return false;
+    }
+    let seq_key = DataKey::CredentialRootSeq;
+    let seq: u32 = env.storage().persistent().get(&seq_key).unwrap_or(0);
+    let next_seq = seq.saturating_add(1);
+    env.storage()
+        .persistent()
+        .set(&DataKey::CredentialRootIndex(next_seq), root);
+    env.storage().persistent().set(&seq_key, &next_seq);
+    env.storage().persistent().set(&indexed_key, &next_seq);
+    true
+}
+
+fn backfill_credential_roots_step(env: &Env) {
+    let backfill_key = DataKey::CredentialRootsBackfillQueue;
+    let legacy_key = DataKey::CredentialRootsBackfill;
+    let cursor_key = DataKey::CredentialRootsBackfillCursor;
+
+    let queue_opt: Option<SorobanVec<BytesN<32>>> = env
+        .storage()
+        .persistent()
+        .get(&backfill_key)
+        .or_else(|| env.storage().persistent().get(&legacy_key));
+
+    if let Some(queue) = queue_opt {
+        let total = queue.len();
+        let mut cursor: u32 = env.storage().persistent().get(&cursor_key).unwrap_or(0);
+        cursor = cursor.min(total);
+
+        let mut processed = 0u32;
+        while cursor < total && processed < MAX_ROOTS_BACKFILL_BATCH {
+            let root = queue.get(cursor).unwrap();
+            index_credential_root(env, &root);
+            cursor = cursor.saturating_add(1);
+            processed = processed.saturating_add(1);
+        }
+
+        if cursor >= total {
+            env.storage().persistent().remove(&backfill_key);
+            env.storage().persistent().remove(&legacy_key);
+            env.storage().persistent().remove(&cursor_key);
+        } else {
+            env.storage().persistent().set(&cursor_key, &cursor);
+        }
+    } else {
+        env.storage().persistent().remove(&cursor_key);
+    }
 }
 
 fn get_active_verifier(env: &Env) -> Address {
@@ -5312,8 +9227,7 @@ fn get_verifier_rotation_state(env: &Env) -> VerifierState {
 fn collect_verifier_slots(env: &Env) -> [Option<VerifierEntry>; 3] {
     let active_addr: Option<Address> = env.storage().persistent().get(&DataKey::Verifier);
 
-    let state_opt: Option<VerifierState> =
-        env.storage().persistent().get(&DataKey::VerifierState);
+    let state_opt: Option<VerifierState> = env.storage().persistent().get(&DataKey::VerifierState);
 
     let active_entry = active_addr.map(|addr| VerifierEntry {
         address: addr,
@@ -5343,7 +9257,9 @@ fn require_active_credential_root(env: &Env, credential_root: &BytesN<32>) {
     if record.status == STATUS_REVOKED {
         panic_with_error!(env, RegistryError::RevokedCredentialRoot);
     }
-    if record.status == STATUS_EXPIRED || (record.expires_at > 0 && env.ledger().timestamp() >= record.expires_at) {
+    if record.status == STATUS_EXPIRED
+        || (record.expires_at > 0 && env.ledger().timestamp() >= record.expires_at)
+    {
         panic_with_error!(env, RegistryError::ExpiredCredentialRoot);
     }
 }
@@ -5456,6 +9372,67 @@ fn record_proof_history(
         reason_code,
     }
     .publish(env);
+}
+
+/// Append an institutional authority history entry for an approver.
+///
+/// Dual-indexed:
+/// 1. Sequential global sequence (`DataKey::AuthorityHistoryEntry(seq)`)
+/// 2. Sequential per-approver sequence (`DataKey::ApproverAuthorityHistoryEntry(approver, seq)`)
+///
+/// This avoids unbounded iteration through historical approvers during queries,
+/// enabling direct O(limit) pagination without scanning or filtering.
+fn record_authority_history(
+    env: &Env,
+    approver: &Address,
+    role: u32,
+    transition: u32,
+    actor: Option<Address>,
+    metadata_hash: Option<BytesN<32>>,
+) -> u32 {
+    let global_seq_key = DataKey::AuthorityHistorySeq;
+    let global_seq: u32 = env.storage().persistent().get(&global_seq_key).unwrap_or(0);
+    let next_global_seq = global_seq
+        .checked_add(1)
+        .unwrap_or_else(|| panic_with_error!(env, RegistryError::HistorySaturated));
+
+    let approver_seq_key = DataKey::ApproverAuthorityHistorySeq(approver.clone());
+    let approver_seq: u32 = env
+        .storage()
+        .persistent()
+        .get(&approver_seq_key)
+        .unwrap_or(0);
+    let next_approver_seq = approver_seq
+        .checked_add(1)
+        .unwrap_or_else(|| panic_with_error!(env, RegistryError::HistorySaturated));
+
+    let now = env.ledger().timestamp();
+    let entry = AuthorityHistoryEntry {
+        reference: next_global_seq,
+        ledger_timestamp: now,
+        approver: approver.clone(),
+        role,
+        transition,
+        actor,
+        metadata_hash,
+    };
+
+    env.storage()
+        .persistent()
+        .set(&DataKey::AuthorityHistoryEntry(next_global_seq), &entry);
+    env.storage()
+        .persistent()
+        .set(&global_seq_key, &next_global_seq);
+
+    env.storage().persistent().set(
+        &DataKey::ApproverAuthorityHistoryEntry(approver.clone(), next_approver_seq),
+        &entry,
+    );
+    env.storage()
+        .persistent()
+        .set(&approver_seq_key, &next_approver_seq);
+
+    next_global_seq
 }
 
 fn require_timestamp_claim_actor(env: &Env, actor: &Address, proof: &ProofRecord) {
@@ -5604,7 +9581,13 @@ fn validate_lineage(
     for cursor in 0..parent_count {
         let parent = parent_proof_ids.get(cursor).unwrap();
 
-        if parent == *output_digest {
+        for prev in 0..cursor {
+            if parent_proof_ids.get(prev).unwrap() == parent {
+                panic_with_error!(env, RegistryError::InvalidLineage);
+            }
+        }
+
+        if parent == *output_digest || check_lineage_cycle(env, &parent, output_digest) {
             panic_with_error!(env, RegistryError::LineageCycle);
         }
         if env
@@ -5618,11 +9601,14 @@ fn validate_lineage(
             }
             continue;
         }
-        if env
+        if let Some(lineage) = env
             .storage()
             .persistent()
-            .has(&DataKey::Lineage(parent.clone()))
+            .get::<DataKey, LineageRecord>(&DataKey::Lineage(parent.clone()))
         {
+            if lineage.depth > max_parent_depth {
+                max_parent_depth = lineage.depth;
+            }
             continue;
         }
         panic_with_error!(env, RegistryError::InvalidLineage);
@@ -5701,10 +9687,8 @@ fn collect_lineage_parent_commitments(
             ));
             continue;
         }
-        if check_lineage_cycle(env, &parent, output_digest) {
-            panic_with_error!(env, RegistryError::LineageCycle);
-        }
     }
+    commitments
 }
 
 fn check_lineage_cycle(env: &Env, proof_id: &BytesN<32>, target: &BytesN<32>) -> bool {
@@ -5827,6 +9811,47 @@ fn parse_silent_witness_public_inputs(env: &Env, public_inputs: &Bytes) -> Silen
         credential_root: BytesN::from_array(env, &credential_root),
         nullifier: BytesN::from_array(env, &nullifier),
         domain_tag: BytesN::from_array(env, &domain_tag),
+    }
+}
+
+struct BrowserSilentWitnessInputs {
+    video_hash: BytesN<32>,
+    credential_root: BytesN<32>,
+    nullifier: BytesN<32>,
+}
+
+/// Parse the 128-byte public-input blob produced by the browser silent_witness Noir circuit
+/// (frontend/public/noir/silent_witness.json).
+///
+/// Layout (4 x BN254 field elements, 32 bytes each):
+///   [ 0.. 32)  video_hash_hi (low 16 bytes)
+///   [32.. 64)  video_hash_lo (low 16 bytes)
+///   [64.. 96)  credential_root
+///   [96..128)  nullifier
+fn parse_browser_silent_witness_public_inputs(
+    env: &Env,
+    public_inputs: &Bytes,
+) -> BrowserSilentWitnessInputs {
+    if public_inputs.len() != SILENT_WITNESS_BROWSER_V1_INPUT_LEN {
+        panic_with_error!(env, RegistryError::InvalidPublicInputs);
+    }
+    let mut frame = [0u8; 128];
+    public_inputs.copy_into_slice(&mut frame);
+
+    let mut video_hash = [0u8; 32];
+    video_hash[..16].copy_from_slice(&frame[16..32]);
+    video_hash[16..].copy_from_slice(&frame[48..64]);
+
+    let mut credential_root = [0u8; 32];
+    credential_root.copy_from_slice(&frame[64..96]);
+
+    let mut nullifier = [0u8; 32];
+    nullifier.copy_from_slice(&frame[96..128]);
+
+    BrowserSilentWitnessInputs {
+        video_hash: BytesN::from_array(env, &video_hash),
+        credential_root: BytesN::from_array(env, &credential_root),
+        nullifier: BytesN::from_array(env, &nullifier),
     }
 }
 
@@ -6181,6 +10206,9 @@ fn decrement_open_dispute_count(env: &Env, proof_id: &BytesN<32>) {
         env.storage().persistent().remove(&key);
     } else {
         env.storage().persistent().set(&key, &new_count);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, BUMP_THRESHOLD_LEDGERS, BUMP_TARGET_LEDGERS);
     }
 }
 
@@ -6194,6 +10222,9 @@ fn decrement_reporter_open_dispute_count(env: &Env, reporter: &Address) {
         env.storage().persistent().remove(&key);
     } else {
         env.storage().persistent().set(&key, &new_count);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, BUMP_THRESHOLD_LEDGERS, BUMP_TARGET_LEDGERS);
     }
 }
 
@@ -6329,6 +10360,42 @@ fn count_pending_proposals(env: &Env) -> u32 {
     pending
 }
 
+// ---------------------------------------------------------------------------
+// Role-change intent digest (#1184)
+// ---------------------------------------------------------------------------
+//
+// A queued privileged transition binds its approved (action, target, payload)
+// tuple with an intent digest computed at propose time and stored alongside
+// the proposal. Execute paths recompute the digest from the freshly loaded
+// proposal and reject any mismatch before dispatch, so a substituted target
+// role cannot be applied. Council and timelock use distinct domains so a
+// council intent cannot be replayed as a timelock intent.
+
+const COUNCIL_INTENT_DOMAIN: &[u8] = b"harpocrates.council.intent.v1";
+const TIMELOCK_INTENT_DOMAIN: &[u8] = b"harpocrates.timelock.intent.v1";
+
+fn intent_digest(
+    env: &Env,
+    domain: &[u8],
+    action: u32,
+    target: &Address,
+    payload: &BytesN<32>,
+) -> BytesN<32> {
+    let mut pre = Bytes::new(env);
+    pre.extend_from_slice(domain);
+    pre.extend_from_slice(&action.to_be_bytes());
+    let target_xdr = target.clone().to_xdr(env);
+    pre.append(&target_xdr);
+    pre.extend_from_array(&payload.to_array());
+    env.crypto().sha256(&pre).into()
+}
+
+fn validate_proof_ttl(env: &Env, ttl_secs: u64) {
+    if ttl_secs == 0 || ttl_secs > MAX_PROOF_TTL_SECS {
+        panic_with_error!(env, RegistryError::InvalidProofTtl);
+    }
+}
+
 fn dispatch_timelocked_action(env: &Env, proposal: &TimelockProposal) {
     match proposal.action {
         1 => {
@@ -6356,6 +10423,14 @@ fn dispatch_timelocked_action(env: &Env, proposal: &TimelockProposal) {
                 issuer: proposal.target.clone(),
             }
             .publish(env);
+            record_authority_history(
+                env,
+                &proposal.target,
+                ROLE_ISSUER,
+                TRANSITION_REVOKED,
+                Some(proposal.proposer.clone()),
+                Some(record.metadata_hash),
+            );
         }
         3 => {
             // `payload` is 32 bytes; the TTL is stored big-endian in the
@@ -6365,6 +10440,7 @@ fn dispatch_timelocked_action(env: &Env, proposal: &TimelockProposal) {
             let mut ttl_bytes = [0u8; 8];
             ttl_bytes.copy_from_slice(&payload_bytes[..8]);
             let ttl_secs = u64::from_be_bytes(ttl_bytes);
+            validate_proof_ttl(env, ttl_secs);
             env.storage()
                 .persistent()
                 .set(&DataKey::ProofTtl, &ttl_secs);
@@ -6372,9 +10448,10 @@ fn dispatch_timelocked_action(env: &Env, proposal: &TimelockProposal) {
         4 => {
             let mut record = get_credential_root_record(env, &proposal.payload);
             record.status = STATUS_REVOKED;
-            env.storage()
-                .persistent()
-                .set(&DataKey::CredentialRootV2(proposal.payload.clone()), &record);
+            env.storage().persistent().set(
+                &DataKey::CredentialRootV2(proposal.payload.clone()),
+                &record,
+            );
             CredentialRootRevoked {
                 credential_root: proposal.payload.clone(),
             }
@@ -6384,9 +10461,10 @@ fn dispatch_timelocked_action(env: &Env, proposal: &TimelockProposal) {
             let mut record = get_credential_root_record(env, &proposal.payload);
             record.status = STATUS_EXPIRED;
             record.expires_at = env.ledger().timestamp();
-            env.storage()
-                .persistent()
-                .set(&DataKey::CredentialRootV2(proposal.payload.clone()), &record);
+            env.storage().persistent().set(
+                &DataKey::CredentialRootV2(proposal.payload.clone()),
+                &record,
+            );
             CredentialRootExpired {
                 credential_root: proposal.payload.clone(),
                 expired_at: record.expires_at,
@@ -6408,6 +10486,295 @@ fn dispatch_timelocked_action(env: &Env, proposal: &TimelockProposal) {
             ContractUpgraded {
                 old_wasm_hash,
                 new_wasm_hash,
+            }
+            .publish(env);
+        }
+        7 => {
+            let delay_secs = decode_u64_payload(&proposal.payload);
+            validate_timelock_delay(env, delay_secs);
+            let previous = get_timelock_min_delay(env);
+            env.storage()
+                .persistent()
+                .set(&DataKey::TimelockMinDelay, &delay_secs);
+            TimelockMinDelaySet {
+                previous_delay: previous,
+                new_delay: delay_secs,
+                set: Symbol::new(env, "set"),
+                set_by: proposal.proposer.clone(),
+            }
+            .publish(env);
+        }
+        _ => panic_with_error!(env, RegistryError::InvalidProposalAction),
+    }
+}
+
+/// Big-endian `u64` in the first 8 bytes of a 32-byte proposal payload.
+fn decode_u64_payload(payload: &BytesN<32>) -> u64 {
+    let mut payload_bytes = [0u8; 32];
+    payload.copy_into_slice(&mut payload_bytes);
+    let mut value = [0u8; 8];
+    value.copy_from_slice(&payload_bytes[..8]);
+    u64::from_be_bytes(value)
+}
+
+fn validate_timelock_delay(env: &Env, delay_secs: u64) {
+    if delay_secs == 0 || delay_secs > MAX_TIMELOCK_MIN_DELAY_SECS {
+        panic_with_error!(env, RegistryError::InvalidTimelockDelay);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Admin Council helpers
+// ---------------------------------------------------------------------------
+
+fn get_admin_council_record(env: &Env) -> Option<AdminCouncil> {
+    env.storage().persistent().get(&DataKey::AdminCouncil)
+}
+
+fn is_council_active(env: &Env) -> bool {
+    match get_admin_council_record(env) {
+        Some(council) => env.ledger().timestamp() >= council.effective_at,
+        None => false,
+    }
+}
+
+fn next_council_proposal_id(env: &Env) -> u32 {
+    let current: u32 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::CouncilProposalSeq)
+        .unwrap_or(0u32);
+    let next = current.saturating_add(1);
+    env.storage()
+        .persistent()
+        .set(&DataKey::CouncilProposalSeq, &next);
+    next
+}
+
+fn get_council_proposal_or_panic(env: &Env, proposal_id: u32) -> CouncilProposal {
+    env.storage()
+        .persistent()
+        .get(&DataKey::CouncilProposal(proposal_id))
+        .unwrap_or_else(|| panic_with_error!(env, RegistryError::ProposalNotFound))
+}
+
+fn append_revocation_root_history(env: &Env, revocation_root: &BytesN<32>) {
+    let existing: SorobanVec<RevocationRootEntry> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::RevocationRoots)
+        .unwrap_or_else(|| SorobanVec::new(env));
+    let mut deduped = SorobanVec::new(env);
+    for entry in existing.iter() {
+        if entry.root != *revocation_root {
+            deduped.push_back(entry);
+        }
+    }
+    let mut history = SorobanVec::new(env);
+    let len = deduped.len();
+    let start = if len >= MAX_REVOCATION_ROOT_HISTORY {
+        len - (MAX_REVOCATION_ROOT_HISTORY - 1)
+    } else {
+        0
+    };
+    let mut idx = start;
+    while idx < len {
+        if let Some(entry) = deduped.get(idx) {
+            history.push_back(entry);
+        }
+        idx += 1;
+    }
+    history.push_back(RevocationRootEntry {
+        root: revocation_root.clone(),
+        activation_ledger: env.ledger().sequence(),
+    });
+    env.storage()
+        .persistent()
+        .set(&DataKey::RevocationRoots, &history);
+}
+
+fn dispatch_council_action(env: &Env, proposal: &CouncilProposal) {
+    match proposal.action {
+        1 => {
+            // SetVerifier
+            env.storage()
+                .persistent()
+                .set(&DataKey::Verifier, &proposal.target);
+            env.storage().persistent().remove(&DataKey::VerifierState);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::VerifierCircuitVersions);
+            VerifierSet {
+                verifier: proposal.target.clone(),
+            }
+            .publish(env);
+        }
+        2 => {
+            // RevokeIssuer
+            let mut record = get_issuer_record(env, &proposal.target);
+            record.active = false;
+            env.storage()
+                .persistent()
+                .set(&DataKey::Issuer(proposal.target.clone()), &record);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::IssuerRotation(proposal.target.clone()));
+            IssuerRevoked {
+                issuer: proposal.target.clone(),
+            }
+            .publish(env);
+            record_authority_history(
+                env,
+                &proposal.target,
+                ROLE_ISSUER,
+                TRANSITION_REVOKED,
+                Some(proposal.proposer.clone()),
+                Some(record.metadata_hash),
+            );
+        }
+        3 => {
+            // UpgradeStorage
+            let had_version = env.storage().persistent().has(&DataKey::SchemaVersion);
+            let current_version: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::SchemaVersion)
+                .unwrap_or(SchemaVersion::V1 as u32);
+            let target_version = SchemaVersion::V2 as u32;
+
+            if !had_version {
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::SchemaVersion, &(SchemaVersion::V1 as u32));
+            }
+            let actual_current = if !had_version {
+                SchemaVersion::V1 as u32
+            } else {
+                current_version
+            };
+            if actual_current < target_version {
+                if let Some(admin) = env
+                    .storage()
+                    .persistent()
+                    .get::<DataKey, Address>(&DataKey::Admin)
+                {
+                    if let Some(mut conflicting) = env
+                        .storage()
+                        .persistent()
+                        .get::<DataKey, IssuerRecord>(&DataKey::Issuer(admin.clone()))
+                    {
+                        if conflicting.active {
+                            conflicting.active = false;
+                            env.storage()
+                                .persistent()
+                                .set(&DataKey::Issuer(admin.clone()), &conflicting);
+                            env.storage()
+                                .persistent()
+                                .remove(&DataKey::IssuerRotation(admin.clone()));
+                            IssuerRevoked { issuer: admin }.publish(env);
+                        }
+                    }
+                }
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::SchemaVersion, &target_version);
+                SchemaUpgraded {
+                    previous: actual_current,
+                    current: target_version,
+                }
+                .publish(env);
+            }
+            backfill_credential_roots_step(env);
+        }
+        4 => {
+            // SetRevocationRoot
+            env.storage()
+                .persistent()
+                .set(&DataKey::RevocationRoot, &proposal.payload);
+            append_revocation_root_history(env, &proposal.payload);
+            RevocationRootSet {
+                revocation_root: proposal.payload.clone(),
+            }
+            .publish(env);
+        }
+        5 => {
+            // ScheduleVerifierRotation
+            let active_verifier = get_active_verifier(env);
+            let state = VerifierState {
+                active_verifier: Some(active_verifier.clone()),
+                pending_verifier: Some(proposal.target.clone()),
+                previous_verifier: Some(active_verifier.clone()),
+                activation_ledger: 0,
+                overlap_window: 0,
+                rollback_window: 0,
+                rollback_window_end: 0,
+            };
+            env.storage()
+                .persistent()
+                .set(&DataKey::VerifierState, &state);
+            VerifierRotationScheduled {
+                active_verifier: active_verifier.clone(),
+                pending_verifier: proposal.target.clone(),
+                activation_ledger: 0,
+                overlap_window: 0,
+                rollback_window: 0,
+            }
+            .publish(env);
+        }
+        6 => {
+            // ActivateVerifierRotation
+            let mut state = get_verifier_rotation_state(env);
+            let pending_verifier = state
+                .pending_verifier
+                .clone()
+                .unwrap_or_else(|| panic_with_error!(env, RegistryError::RotationNotScheduled));
+            let active_verifier = state
+                .active_verifier
+                .clone()
+                .unwrap_or_else(|| panic_with_error!(env, RegistryError::RotationNotScheduled));
+            let current_ledger = u64::from(env.ledger().sequence());
+
+            state.active_verifier = Some(pending_verifier.clone());
+            state.pending_verifier = None;
+            state.rollback_window_end = current_ledger.saturating_add(state.rollback_window.max(0));
+            env.storage()
+                .persistent()
+                .set(&DataKey::VerifierState, &state);
+            env.storage()
+                .persistent()
+                .set(&DataKey::Verifier, &pending_verifier);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::VerifierCircuitVersions);
+            VerifierRotationActivated {
+                active_verifier: pending_verifier,
+                previous_verifier: active_verifier,
+                rollback_window_end: state.rollback_window_end,
+            }
+            .publish(env);
+        }
+        7 => {
+            // RollbackVerifierRotation
+            let state = get_verifier_rotation_state(env);
+            let active_verifier = state
+                .active_verifier
+                .clone()
+                .unwrap_or_else(|| panic_with_error!(env, RegistryError::RotationNotScheduled));
+            let previous_verifier = state
+                .previous_verifier
+                .clone()
+                .unwrap_or_else(|| panic_with_error!(env, RegistryError::RotationNotScheduled));
+
+            env.storage()
+                .persistent()
+                .set(&DataKey::Verifier, &previous_verifier);
+            env.storage().persistent().remove(&DataKey::VerifierState);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::VerifierCircuitVersions);
+            VerifierRotationRolledBack {
+                active_verifier: previous_verifier.clone(),
+                previous_verifier: active_verifier,
             }
             .publish(env);
         }
@@ -6495,6 +10862,161 @@ fn u32_from_be_bytes(bytes: &[u8; 32]) -> u32 {
     u32::from_be_bytes([bytes[28], bytes[29], bytes[30], bytes[31]])
 }
 
+fn preflight_accept(
+    tier: u32,
+    circuit_version: u32,
+    envelope_version: u32,
+) -> StatementPreflightResult {
+    StatementPreflightResult {
+        preflight_accepted: true,
+        cryptographically_verified: false,
+        proof_stored: false,
+        requires_crypto_verify: true,
+        stage: PreflightStage::StructureAndPolicyOnly,
+        registry_error_code: 0,
+        codec_reject_code: verifier_inputs::ACCEPTED_CODE,
+        tier,
+        circuit_version,
+        envelope_version,
+    }
+}
+
+fn preflight_reject(
+    tier: u32,
+    circuit_version: u32,
+    envelope_version: u32,
+    registry_error_code: u32,
+    codec_reject_code: u32,
+) -> StatementPreflightResult {
+    StatementPreflightResult {
+        preflight_accepted: false,
+        cryptographically_verified: false,
+        proof_stored: false,
+        requires_crypto_verify: true,
+        stage: PreflightStage::StructureAndPolicyOnly,
+        registry_error_code,
+        codec_reject_code,
+        tier,
+        circuit_version,
+        envelope_version,
+    }
+}
+
+fn map_codec_reject_to_registry_error(code: verifier_inputs::RejectCode) -> RegistryError {
+    match code {
+        verifier_inputs::RejectCode::MalformedHex | verifier_inputs::RejectCode::Length => {
+            RegistryError::InvalidPublicInputs
+        }
+        verifier_inputs::RejectCode::Padding
+        | verifier_inputs::RejectCode::NonCanonicalField
+        | verifier_inputs::RejectCode::ZeroField
+        | verifier_inputs::RejectCode::UnknownSchema
+        | verifier_inputs::RejectCode::UnsupportedCriticalField => {
+            RegistryError::InvalidPublicInputs
+        }
+        verifier_inputs::RejectCode::DomainMismatch => RegistryError::DomainTagMismatch,
+        verifier_inputs::RejectCode::VersionMismatch => RegistryError::CircuitVersionMismatch,
+        verifier_inputs::RejectCode::ProofUndersize
+        | verifier_inputs::RejectCode::ProofOversize => RegistryError::InvalidProof,
+    }
+}
+
+fn check_preflight_envelope(
+    env: &Env,
+    version: u32,
+    metadata_hash: &BytesN<32>,
+) -> Result<(), RegistryError> {
+    if version < METADATA_ENVELOPE_V1 || version > METADATA_ENVELOPE_VERSION_MAX {
+        return Err(RegistryError::UnsupportedMetadataEnvelopeVersion);
+    }
+    let zero = BytesN::from_array(env, &[0u8; 32]);
+    if version > METADATA_ENVELOPE_V1 && *metadata_hash == zero {
+        return Err(RegistryError::InvalidMetadataEnvelope);
+    }
+    Ok(())
+}
+
+fn check_preflight_unique(
+    env: &Env,
+    proof_id: &BytesN<32>,
+    video_hash: &BytesN<32>,
+) -> Result<(), RegistryError> {
+    if env
+        .storage()
+        .persistent()
+        .has(&DataKey::Proof(proof_id.clone()))
+    {
+        return Err(RegistryError::DuplicateProof);
+    }
+    if env
+        .storage()
+        .persistent()
+        .has(&DataKey::Video(video_hash.clone()))
+    {
+        return Err(RegistryError::DuplicateVideo);
+    }
+    Ok(())
+}
+
+fn check_active_credential_root(
+    env: &Env,
+    credential_root: &BytesN<32>,
+) -> Result<(), RegistryError> {
+    let Some(record) = get_credential_root_record_opt(env, credential_root) else {
+        return Err(RegistryError::UnknownCredentialRoot);
+    };
+    if record.status == STATUS_REVOKED {
+        return Err(RegistryError::RevokedCredentialRoot);
+    }
+    if record.status == STATUS_EXPIRED
+        || (record.expires_at > 0 && env.ledger().timestamp() >= record.expires_at)
+    {
+        return Err(RegistryError::ExpiredCredentialRoot);
+    }
+    Ok(())
+}
+
+fn check_issuer_quota_available(env: &Env, subject: &Address) -> Result<(), RegistryError> {
+    let quota_key = DataKey::IssuerQuota(subject.clone());
+    let quota: Option<IssuerQuotaRecord> = env.storage().persistent().get(&quota_key);
+    let Some(quota) = quota else {
+        return Ok(());
+    };
+    if quota.max_registrations == 0 || quota.window_secs == 0 {
+        return Ok(());
+    }
+
+    let bucket = issuer_quota_bucket(env, quota.window_secs);
+    let usage_key = DataKey::IssuerQuotaUsage(subject.clone());
+    let stored: Option<IssuerQuotaUsage> = env.storage().persistent().get(&usage_key);
+    let usage = match stored {
+        Some(usage) if usage.bucket == bucket => usage,
+        _ => IssuerQuotaUsage { bucket, count: 0 },
+    };
+
+    if usage.count >= quota.max_registrations {
+        return Err(RegistryError::IssuerQuotaExhausted);
+    }
+
+    Ok(())
+}
+
+fn check_supported_circuit_version(
+    ctx: &VerifierContext,
+    circuit_version: u32,
+) -> Result<(), RegistryError> {
+    if circuit_version < MIN_SUPPORTED_CIRCUIT_VERSION
+        || circuit_version > MAX_SUPPORTED_CIRCUIT_VERSION
+    {
+        return Err(RegistryError::UnsupportedCircuitVersion);
+    }
+    let (min_v, max_v) = ctx.circuit_versions;
+    if circuit_version < min_v || circuit_version > max_v {
+        return Err(RegistryError::UnsupportedCircuitVersion);
+    }
+    Ok(())
+}
+
 /// Test-only helpers for reading contract events.
 ///
 /// `env.events().all()` only reflects the most recent invocation, so callers
@@ -6546,16 +11068,35 @@ pub(crate) mod event_test_utils {
     pub fn has_event(env: &Env, prefix: &[&str]) -> bool {
         count_events(env, prefix) > 0
     }
+
+    /// Extract a `u32` field from a `#[contractevent]` XDR map payload.
+    pub fn event_u32_field(event: &soroban_sdk::xdr::ContractEvent, field: &str) -> Option<u32> {
+        let ContractEventBody::V0(v0) = &event.body;
+        if let ScVal::Map(Some(entries)) = &v0.data {
+            for entry in entries.iter() {
+                if let (ScVal::Symbol(k), ScVal::U32(v)) = (&entry.key, &entry.val) {
+                    if format!("{}", k.0) == field {
+                        return Some(*v);
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_aggregation;
 #[cfg(test)]
 mod test_auth;
 #[cfg(test)]
 mod test_budget;
 #[cfg(test)]
 mod test_conformance;
+#[cfg(test)]
+mod test_credential_root_backfill;
 #[cfg(test)]
 mod test_delegation;
 #[cfg(test)]
@@ -6573,19 +11114,33 @@ mod test_identity_tier_properties;
 #[cfg(test)]
 mod test_invariants;
 #[cfg(test)]
+mod test_issuer_quota;
+#[cfg(test)]
 mod test_issuer_rotation;
+#[cfg(test)]
+mod test_lifecycle;
 #[cfg(test)]
 mod test_lineage;
 #[cfg(test)]
+mod test_list_credential_roots;
+#[cfg(test)]
 mod test_metadata_envelope;
 #[cfg(test)]
-mod test_invariants;
-#[cfg(test)]
 mod test_pause;
+#[cfg(test)]
+mod test_preflight;
+#[cfg(test)]
+mod test_proof_statement_compatibility;
+#[cfg(test)]
+mod test_proof_status_details;
+#[cfg(test)]
+mod test_receipt;
 #[cfg(test)]
 mod test_registration_replay;
 #[cfg(test)]
 mod test_revocation;
+#[cfg(test)]
+mod test_roles;
 #[cfg(test)]
 mod test_schema;
 #[cfg(test)]
@@ -6595,15 +11150,61 @@ mod test_selective_disclosure;
 #[cfg(test)]
 mod test_state_machine;
 #[cfg(test)]
+mod test_threshold_seal;
+#[cfg(test)]
 pub mod test_timelock;
 #[cfg(test)]
 mod test_timestamp_claim;
 #[cfg(test)]
-mod test_selective_disclosure;
+mod test_ttl;
 #[cfg(test)]
-mod test_list_verifiers;
+mod test_uninitialized;
+#[cfg(test)]
 mod test_upgrade_compat;
 #[cfg(test)]
 mod test_verifier_versions;
+
+// -----------------------------------------------------------------------------
+// Selective-disclosure parser fuzzing support
+// -----------------------------------------------------------------------------
+
+#[cfg(any(feature = "fuzzing", test))]
+pub fn fuzz_parse_selective_disclosure_inputs(env: &Env, public_inputs: &Bytes) -> bool {
+    // Reject malformed lengths without triggering the contract's expected
+    // panic. Valid-length inputs are passed to the actual production parser.
+    if public_inputs.len() != 352 {
+        return false;
+    }
+
+    let _ = parse_selective_disclosure_inputs(env, public_inputs);
+    true
+}
+
 #[cfg(test)]
-mod test_ttl;
+mod selective_disclosure_parser_boundary_tests {
+    use super::*;
+    use soroban_sdk::{Bytes, Env};
+
+    #[test]
+    fn accepts_exact_selective_disclosure_input_length() {
+        let env = Env::default();
+        let input = Bytes::from_array(&env, &[0u8; 352]);
+
+        assert!(fuzz_parse_selective_disclosure_inputs(&env, &input));
+    }
+
+    #[test]
+    fn rejects_malformed_selective_disclosure_input_lengths() {
+        let env = Env::default();
+
+        let data = [0u8; 704];
+        for length in [0usize, 1, 351, 353, 704] {
+            let input = Bytes::from_slice(&env, &data[..length]);
+
+            assert!(
+                !fuzz_parse_selective_disclosure_inputs(&env, &input),
+                "expected rejection for input length {length}"
+            );
+        }
+    }
+}

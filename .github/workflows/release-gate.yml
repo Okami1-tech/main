@@ -10,10 +10,16 @@ on:
       - 'backend/**'
       - 'contracts/**'
       - 'zk/**'
+      - 'changelog.d/**'
+      - 'CONTRIBUTING.md'
+      - 'DEPLOY.md'
+      - 'docs/**'
       - '.github/labels.yml'
       - '.github/labeler.yml'
       - '.github/dependabot.yml'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
       - '.github/workflows/release-gate.yml'
+      - '.pre-commit-config.yaml'
   push:
     branches: [main]
     paths:
@@ -24,9 +30,14 @@ on:
       - 'backend/**'
       - 'contracts/**'
       - 'zk/**'
+      - 'CONTRIBUTING.md'
+      - 'DEPLOY.md'
+      - 'docs/**'
       - '.github/labels.yml'
       - '.github/labeler.yml'
       - '.github/dependabot.yml'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.pre-commit-config.yaml'
 
 permissions:
   contents: read
@@ -41,16 +52,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Verify dependency pins and lockfiles
         run: python3 devx/check_dependency_pins.py
+      - name: Check source-path case collisions
+        run: python3 devx/check_case_collisions.py
+      - name: Check documented contributor commands
+        run: python3 devx/check_contributor_commands.py
+      - name: Check duplicate top-level function definitions
+        run: python3 devx/check_duplicate_definitions.py
       - name: Install backend dependencies
-        run: python3 -m pip install --requirement backend/requirements.txt
+        run: python3 -m pip install --requirement backend/requirements.txt --requirement backend/requirements-dev.txt
       - name: Verify manifest and digests
         run: python3 devx/release_guard.py
+      - name: Verify cross-layer protocol compatibility
+        run: python3 devx/protocol_compatibility.py --check
       - name: Publish cross-layer compatibility report
         run: |
           python3 devx/compatibility_report.py --write --stable --check
@@ -65,5 +84,12 @@ jobs:
             .github/labeler.yml .github/labels.yml
       - name: Validate Dependabot configuration
         run: python3 devx/dependabot_config.py --check .github/dependabot.yml
+      - name: Check changelog fragments
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels) }}
+        run: |
+          python3 devx/check_changelog_fragment.py --labels "$PR_LABELS"
       - name: Exercise negative release-gate paths
         run: python3 -m unittest discover -s devx -p 'test_*.py' -v
+

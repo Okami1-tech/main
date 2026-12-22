@@ -2,7 +2,7 @@ import logging
 import threading
 
 from config import load_config
-from db import purge_expired_events
+from db import count_expired_events, purge_expired_events
 from metrics import collector as metrics_collector
 from logging_utils import log_structured
 
@@ -45,7 +45,57 @@ class RetentionWorker:
 
             self._stop_event.wait(self.interval_seconds)
 
+    def _dry_run(self) -> None:
+        """Report how many events a real run would delete, without deleting."""
+        eligible = count_expired_events()
+        metrics_collector.set_retention_dry_run_eligible(eligible)
+        log_structured(
+            LOGGER,
+            logging.INFO,
+            {"event": "retention_worker_dry_run", "eligible_count": eligible},
+        )
+        try:
+            from streaming_upload import preview_upload_session_retention
+            session_preview = preview_upload_session_retention()
+            log_structured(
+                LOGGER,
+                logging.INFO,
+                {
+                    "event": "retention_upload_sessions_dry_run",
+                    "eligible_count": session_preview.expired_count,
+                    "reclaimable_bytes": session_preview.reclaimable_bytes,
+                    "active_skipped": session_preview.active_skipped_count,
+                },
+            )
+        except Exception as error:
+            log_structured(
+                LOGGER,
+                logging.ERROR,
+                {"event": "retention_upload_sessions_error", "error_type": type(error).__name__},
+            )
+        try:
+            from idempotency import count_expired_idempotency_records
+            eligible_idempotency = count_expired_idempotency_records()
+            log_structured(
+                LOGGER,
+                logging.INFO,
+                {
+                    "event": "retention_idempotency_records_dry_run",
+                    "eligible_count": eligible_idempotency,
+                },
+            )
+        except Exception as error:
+            log_structured(
+                LOGGER,
+                logging.ERROR,
+                {"event": "retention_idempotency_records_error", "error_type": type(error).__name__},
+            )
+
     def _purge(self) -> None:
+        if getattr(load_config(), "retention_dry_run", False):
+            self._dry_run()
+            return
+
         while True:
             receipts = purge_expired_events(batch_size=self.batch_size)
             num_deleted = len(receipts)
@@ -75,6 +125,68 @@ class RetentionWorker:
                 logging.ERROR,
                 {"event": "retention_job_files_error", "error_type": type(error).__name__},
             )
+
+        try:
+            from streaming_upload import purge_expired_upload_sessions
+            purged_sessions, reclaimed_bytes, active_skipped = purge_expired_upload_sessions()
+            if purged_sessions > 0 or active_skipped > 0:
+                log_structured(
+                    LOGGER,
+                    logging.INFO,
+                    {
+                        "event": "retention_upload_sessions_purged",
+                        "count": purged_sessions,
+                        "reclaimed_bytes": reclaimed_bytes,
+                        "active_skipped": active_skipped,
+                    },
+                )
+        except Exception as error:
+            log_structured(
+                LOGGER,
+                logging.ERROR,
+                {"event": "retention_upload_sessions_error", "error_type": type(error).__name__},
+            )
+
+        config = load_config()
+        if getattr(config, "retention_blob_gc_enabled", False) or getattr(config, "retention_unreferenced_blobs_enabled", False):
+            try:
+                from evidence_storage import collect_unreferenced_blobs
+                while True:
+                    purged_blobs = collect_unreferenced_blobs(limit=self.batch_size)
+                    if purged_blobs > 0:
+                        log_structured(
+                            LOGGER,
+                            logging.INFO,
+                            {"event": "retention_blobs_purged", "count": purged_blobs},
+                        )
+                    if purged_blobs < self.batch_size:
+                        break
+            except Exception as error:
+                log_structured(
+                    LOGGER,
+                    logging.ERROR,
+                    {"event": "retention_blobs_error", "error_type": type(error).__name__},
+                )
+
+        try:
+            from idempotency import purge_expired_idempotency_records
+            while True:
+                purged_idempotency = purge_expired_idempotency_records(batch_size=self.batch_size)
+                if purged_idempotency > 0:
+                    log_structured(
+                        LOGGER,
+                        logging.INFO,
+                        {"event": "retention_idempotency_records_purged", "count": purged_idempotency},
+                    )
+                if purged_idempotency < self.batch_size:
+                    break
+        except Exception as error:
+            log_structured(
+                LOGGER,
+                logging.ERROR,
+                {"event": "retention_idempotency_records_error", "error_type": type(error).__name__},
+            )
+
 
 _worker: RetentionWorker | None = None
 

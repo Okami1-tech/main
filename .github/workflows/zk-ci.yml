@@ -8,6 +8,8 @@ on:
       - "backend/verifier_inputs.py"
       - "backend/test_conformance_vectors.py"
       - "backend/test_verifier_fuzz.py"
+      - "devx/**"
+      - "docs/proof-release-evidence.md"
       - ".github/workflows/zk-ci.yml"
   push:
     branches:
@@ -18,6 +20,8 @@ on:
       - "backend/verifier_inputs.py"
       - "backend/test_conformance_vectors.py"
       - "backend/test_verifier_fuzz.py"
+      - "devx/**"
+      - "docs/proof-release-evidence.md"
       - ".github/workflows/zk-ci.yml"
 
 permissions:
@@ -54,6 +58,17 @@ jobs:
       - name: Install test runner
         run: pip install pytest
 
+      - name: Gate reviewed public-input layouts
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n "$BASE_REF" && "$BASE_REF" != "0000000000000000000000000000000000000000" ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            python zk/tools/public_input_compatibility.py --base-ref "$BASE_REF"
+          else
+            python zk/tools/public_input_compatibility.py
+          fi
+
       - name: Unit-test the manifest tool
         run: python -m pytest zk/tools -q
 
@@ -69,6 +84,8 @@ jobs:
           mkdir -p zk/bench/results
           zk/bench/run.sh run --target ci --synthetic --out zk/bench/results/ci-gate.json
           zk/bench/run.sh compare --report zk/bench/results/ci-gate.json
+          zk/bench/run.sh run --target revocation_ci --synthetic --out zk/bench/results/revocation-ci-gate.json
+          zk/bench/run.sh compare --report zk/bench/results/revocation-ci-gate.json
 
       - name: Check the toolchain lock parses and is self-consistent
         run: |
@@ -123,6 +140,20 @@ jobs:
           else
             echo "no committed circuit provenance yet; provenance check is inert"
           fi
+
+      - name: Build credential-free proof release evidence bundle
+        # Static assembly only: no nargo/bb, credentials, witnesses, or network.
+        # Proving checks that were not executed are reported as
+        # missing_evidence, never as passes.
+        run: python devx/proof_release_evidence.py --out zk/release/proof-evidence.json
+
+      - name: Publish proof release evidence bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: proof-release-evidence-${{ github.run_id }}
+          path: zk/release/proof-evidence.json
+          if-no-files-found: error
+          retention-days: 14
 
   circuit-build:
     name: Build Noir circuits and verify artifacts
@@ -183,10 +214,10 @@ jobs:
         run: |
           if [ -f zk/artifacts.manifest.json ]; then
             echo "Committed manifest found; building and verifying..."
-            zk/noir/scripts/reproducible-build.sh --verify
+            python zk/tools/build_circuits.py build all --verify
           else
             echo "No committed manifest found; building once to generate artifacts..."
-            zk/noir/scripts/reproducible-build.sh --single
+            python zk/tools/build_circuits.py build all --single
           fi
 
       - name: Verify circuit gate and opcode counts against gates.lock.json
@@ -209,6 +240,11 @@ jobs:
         run: |
           ( cd zk/noir/silent_witness && nargo test )
           ( cd zk/noir/silent_witness_helper && nargo test )
+
+      - name: Test the revocation witness circuits
+        run: |
+          ( cd zk/noir/revocation_witness && nargo test )
+          ( cd zk/noir/revocation_witness_helper && nargo test )
 
   conformance-vectors:
     name: Cross-layer conformance vectors

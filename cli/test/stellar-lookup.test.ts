@@ -48,7 +48,7 @@ function createEnvelope(operation: xdr.Operation): Uint8Array {
     .setTimeout(30)
     .build()
 
-  return transaction.toEnvelope().toXdr()
+  return transaction.toEnvelope().toXDR()
 }
 
 function createContractInvocationEnvelope(
@@ -125,17 +125,14 @@ describe('lookupByVideoHash source handling', () => {
 
   it('does not call getAccount when no source address is given', async () => {
     try {
-      await lookupByVideoHash(
+      await lookupByVideoHash({
+        videoHash: '00'.repeat(32),
+        rpcUrl: 'https://rpc.example.test',
         contractId,
-        '00'.repeat(32),
-        {
-          rpcUrl: 'https://rpc.example.test',
-        },
-      )
+      })
     } catch {
-      // Network or simulation errors are irrelevant to this assertion.
+      // Network errors from the unreachable RPC are irrelevant here.
     }
-
     expect(getAccountMock).not.toHaveBeenCalled()
   })
 })

@@ -32,6 +32,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from errors import (
     INTERNAL_ERROR,
@@ -47,7 +48,7 @@ REPO_ROOT = BACKEND_DIR.parent
 
 # The OpenAPI generator reads the same AST contract this suite pins against.
 if str(REPO_ROOT / "devx") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "devx"))
+    sys.path.append(str(REPO_ROOT / "devx"))
 
 import generate_api_schema  # noqa: E402  (path is set above)
 
@@ -755,6 +756,31 @@ class SuccessEnvelopeConformanceTest(unittest.TestCase):
         self.assertEqual(body["checks"], {"evidence_binding": True})
         self.assertEqual(body["request_id"], response.headers["X-Request-ID"])
 
+    def test_job_status_contract(self) -> None:
+        # GET /api/jobs/<id> (issue #803): documented fields, ``progress`` is
+        # null until a processor reports it, and the request payload is never
+        # part of the response.
+        import db
+
+        job_id = db.enqueue_job("embed", {"filename": "clip.mp4", "metadata": {"proofId": HEX_32}})
+        self.addCleanup(db._JOBS.pop, job_id, None)
+        response = self.client.get(f"/api/jobs/{job_id}")
+        self.assertEqual(response.status_code, 200)
+        body = _get_json(response)
+        self.assertIs(body["ok"], True)
+        job = body["job"]
+        for field in ("id", "type", "status", "result", "progress", "created_at"):
+            self.assertIn(field, job)
+        self.assertIsNone(job["progress"])
+        self.assertNotIn("payload", job)
+        self.assertFalse([key for key in job if key.startswith("_")])
+        self.assertNotIn(HEX_32, response.get_data(as_text=True))
+
+        db._JOBS[job_id]["status"] = "running"
+        db.report_job_progress(job_id, "embedding", 50, now=1.0)
+        job = _get_json(self.client.get(f"/api/jobs/{job_id}"))["job"]
+        self.assertEqual(job["progress"], {"phase": "embedding", "percent": 50.0})
+
     def test_request_id_propagates_to_every_json_object_body(self) -> None:
         for method, path in (
             ("get", "/health"),
@@ -778,6 +804,132 @@ class SuccessEnvelopeConformanceTest(unittest.TestCase):
             self.skipTest("metrics endpoint disabled in this configuration")
         self.assertTrue(response.mimetype.startswith("text/plain"))
         self.assertNotIn(b"request_id", response.data)
+
+
+class SilentWitnessRouteContractTest(unittest.TestCase):
+    """Focused contract coverage for POST /api/noir/silent-witness."""
+
+    def setUp(self) -> None:
+        self._env = _app_env(
+            {"NOIR_WORKER_ENABLED": "true", "RATELIMIT_ENABLED": "false"},
+            clear=CLEAR_ENV,
+        )
+        self.client = self._env.__enter__()
+        self.addCleanup(lambda: self._env.__exit__(None, None, None))
+
+    def test_silent_witness_returns_generated_proof_artifacts(self) -> None:
+        stub_proof = {
+            "proof": "deadbeef" * 8,
+            "public_inputs": ["0x01", "0x02"],
+            "nullifier": HEX_32_B,
+        }
+        with mock.patch.object(
+            app_module, "generate_silent_witness", return_value=stub_proof
+        ) as mock_gen:
+            response = self.client.post(
+                "/api/noir/silent-witness",
+                json={
+                    "videoHash": HEX_32.upper(),
+                    "credentialSecret": "12345678901234567890",
+                    "nullifierSecret": "98765432109876543210",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        body = _get_json(response)
+        self.assertIs(body["ok"], True)
+        self.assertEqual(body["proof"], stub_proof)
+        self.assertEqual(body["request_id"], response.headers["X-Request-ID"])
+        mock_gen.assert_called_once_with(
+            HEX_32,
+            "12345678901234567890",
+            "98765432109876543210",
+            "0",
+            0,
+        )
+        raw = response.get_data(as_text=True)
+        self.assertNotIn("12345678901234567890", raw)
+        self.assertNotIn("98765432109876543210", raw)
+
+    def test_silent_witness_forwards_explicit_scope_and_epoch(self) -> None:
+        stub_proof = {"proof": "cafebabe" * 4}
+        with mock.patch.object(
+            app_module, "generate_silent_witness", return_value=stub_proof
+        ) as mock_gen:
+            response = self.client.post(
+                "/api/noir/silent-witness",
+                json={
+                    "videoHash": HEX_32,
+                    "credentialSecret": "42",
+                    "nullifierSecret": "99",
+                    "verifierScope": "7",
+                    "epoch": 3,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        body = _get_json(response)
+        self.assertIs(body["ok"], True)
+        self.assertEqual(body["proof"], stub_proof)
+        mock_gen.assert_called_once_with(HEX_32, "42", "99", "7", 3)
+
+    def test_silent_witness_runtime_error_returns_internal_error_envelope(self) -> None:
+        with mock.patch.object(
+            app_module,
+            "generate_silent_witness",
+            side_effect=RuntimeError(f"backend stderr {SENSITIVE_SENTINEL}"),
+        ):
+            response = self.client.post(
+                "/api/noir/silent-witness",
+                json={
+                    "videoHash": HEX_32,
+                    "credentialSecret": "42",
+                    "nullifierSecret": "99",
+                },
+            )
+
+        self.assertEqual(response.status_code, 500)
+        body = _get_json(response)
+        self.assertEqual(_classify_error_body(body), "envelope")
+        self.assertEqual(body["error"]["code"], INTERNAL_ERROR)
+        self.assertEqual(body["request_id"], response.headers["X-Request-ID"])
+        self.assertNotIn(SENSITIVE_SENTINEL, response.get_data(as_text=True))
+
+    def test_silent_witness_value_error_returns_validation_envelope(self) -> None:
+        with mock.patch.object(
+            app_module,
+            "generate_silent_witness",
+            side_effect=ValueError(f"bad field {SENSITIVE_SENTINEL}"),
+        ):
+            response = self.client.post(
+                "/api/noir/silent-witness",
+                json={
+                    "videoHash": HEX_32,
+                    "credentialSecret": "42",
+                    "nullifierSecret": "99",
+                },
+            )
+
+        self.assertEqual(response.status_code, 400)
+        body = _get_json(response)
+        self.assertEqual(_classify_error_body(body), "envelope")
+        self.assertEqual(body["error"]["code"], VALIDATION_ERROR)
+        self.assertNotIn(SENSITIVE_SENTINEL, response.get_data(as_text=True))
+
+    def test_silent_witness_rejects_boolean_epoch(self) -> None:
+        with mock.patch.object(app_module, "generate_silent_witness") as mock_gen:
+            response = self.client.post(
+                "/api/noir/silent-witness",
+                json={
+                    "videoHash": HEX_32,
+                    "credentialSecret": "42",
+                    "nullifierSecret": "99",
+                    "epoch": True,
+                },
+            )
+
+        self.assertEqual(response.status_code, 400)
+        mock_gen.assert_not_called()
 
 
 if __name__ == "__main__":

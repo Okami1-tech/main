@@ -15,7 +15,16 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { buildCsp, extractOrigin, validateCsp } from './csp'
+import {
+  buildCsp,
+  buildNginxCspTemplate,
+  checkNginxSecurityHeaderDrift,
+  DEFAULT_API_BASE,
+  DEFAULT_STELLAR_RPC_URL,
+  extractOrigin,
+  renderNginxCspConfig,
+  validateCsp,
+} from './csp'
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
@@ -286,7 +295,17 @@ describe('validateCsp – negative cases (violations must be reported)', () => {
       "script-src 'self' 'unsafe-eval'",
     )
     const violations = validateCsp(policy)
-    expect(violations.some((v) => /unsafe-eval/.test(v) && !/wasm/.test(v))).toBe(true)
+    expect(violations.some((v) => v.includes("contains 'unsafe-eval'"))).toBe(true)
+  })
+
+  it('reports a violation when connect-src contains broad scheme wildcards (https: / wss:)', () => {
+    const policy = goodPolicy().replace(
+      /connect-src [^;]+/,
+      "connect-src 'self' https: wss:",
+    )
+    const violations = validateCsp(policy)
+    expect(violations.some((v) => v.includes('connect-src') && v.includes('https:'))).toBe(true)
+    expect(violations.some((v) => v.includes('connect-src') && v.includes('wss:'))).toBe(true)
   })
 
   it('reports a violation when frame-ancestors is absent', () => {
@@ -337,7 +356,7 @@ describe('nginx.conf – production CSP header presence', () => {
   })
 
   it('includes the always flag on the CSP header', () => {
-    expect(nginxConf).toMatch(/Content-Security-Policy[^;]+\balways\b/i)
+    expect(nginxConf).toMatch(/add_header\s+Content-Security-Policy\s+"[^"]+"\s+always;/i)
   })
 
   it('references the API origin placeholder in connect-src', () => {
@@ -346,6 +365,11 @@ describe('nginx.conf – production CSP header presence', () => {
 
   it('references the Stellar RPC placeholder in connect-src', () => {
     expect(nginxConf).toContain('$VITE_STELLAR_RPC_URL')
+  })
+
+  it('does not allow broad https: or wss: scheme wildcards in connect-src', () => {
+    expect(nginxConf).not.toMatch(/connect-src[^;"]*\bhttps:/i)
+    expect(nginxConf).not.toMatch(/connect-src[^;"]*\bwss:/i)
   })
 
   it("includes 'wasm-unsafe-eval' in the CSP header value", () => {
@@ -369,7 +393,126 @@ describe('nginx.conf – production CSP header presence', () => {
   })
 
   it('also sets X-Frame-Options DENY as belt-and-suspenders', () => {
-    expect(nginxConf).toMatch(/add_header\s+X-Frame-Options\s+DENY\b/i)
+    expect(nginxConf).toMatch(/add_header\s+X-Frame-Options\s+"?DENY"?\s+always;/i)
+  })
+
+  it('matches buildNginxCspTemplate() and has zero header drift across all location blocks', () => {
+    expect(checkNginxSecurityHeaderDrift(nginxConf, buildNginxCspTemplate())).toEqual([])
+  })
+})
+
+// ─── 7b. nginx.conf templating and drift detection ────────────────────────────
+
+describe('nginx.conf – templating and shared header drift checks', () => {
+  const nginxConf = readFileSync(
+    resolve(__dirname, '..', 'nginx.conf'),
+    'utf8',
+  )
+
+  it('renders connect-src with normalized API and RPC origins across all blocks', () => {
+    const rendered = renderNginxCspConfig(nginxConf, {
+      apiBase: 'https://api.harpocrates.example/v1/submit',
+      stellarRpcUrl: 'https://soroban-mainnet.stellar.org/rpc?foo=bar',
+    })
+    const expectedCsp = buildCsp({
+      apiBase: 'https://api.harpocrates.example',
+      stellarRpcUrl: 'https://soroban-mainnet.stellar.org',
+    })
+
+    expect(rendered).not.toContain('$VITE_API_BASE')
+    expect(rendered).not.toContain('$VITE_STELLAR_RPC_URL')
+    expect(rendered).not.toContain('/v1/submit')
+    expect(rendered).not.toContain('/rpc?foo=bar')
+    expect(checkNginxSecurityHeaderDrift(rendered, expectedCsp)).toEqual([])
+  })
+
+  it('falls back to default local/testnet origins when inputs are omitted or blank', () => {
+    const rendered = renderNginxCspConfig(nginxConf, {
+      apiBase: '   ',
+      stellarRpcUrl: '',
+    })
+    const expectedCsp = buildCsp({
+      apiBase: DEFAULT_API_BASE,
+      stellarRpcUrl: DEFAULT_STELLAR_RPC_URL,
+    })
+
+    expect(checkNginxSecurityHeaderDrift(rendered, expectedCsp)).toEqual([])
+  })
+
+  it('rejects invalid or broad scheme origins when rendering nginx.conf', () => {
+    expect(() =>
+      renderNginxCspConfig(nginxConf, { apiBase: 'https:', stellarRpcUrl: RPC }),
+    ).toThrow(/Invalid VITE_API_BASE origin/)
+    expect(() =>
+      renderNginxCspConfig(nginxConf, { apiBase: API, stellarRpcUrl: 'wss:' }),
+    ).toThrow(/Invalid VITE_STELLAR_RPC_URL origin/)
+    expect(() =>
+      renderNginxCspConfig(nginxConf, { apiBase: 'javascript:alert(1)', stellarRpcUrl: RPC }),
+    ).toThrow(/Unsupported VITE_API_BASE protocol/)
+  })
+
+  it('fails when any location block drifts in Content-Security-Policy', () => {
+    const drifted = nginxConf.replace(
+      /(location \/ \{[\s\S]*?add_header Content-Security-Policy ")[^"]+(" always;)/,
+      "$1default-src 'self'; connect-src 'self' https: wss:$2",
+    )
+    const violations = checkNginxSecurityHeaderDrift(drifted)
+    expect(
+      violations.some((v) => v.includes('location [/]') && v.includes('Content-Security-Policy')),
+    ).toBe(true)
+  })
+
+  it('fails when any location block drops a shared security header', () => {
+    const drifted = nginxConf.replace(
+      /(location \^~ \/noir\/ \{[\s\S]*?)\s*add_header Cross-Origin-Embedder-Policy "require-corp" always;/,
+      '$1',
+    )
+    const violations = checkNginxSecurityHeaderDrift(drifted)
+    expect(
+      violations.some(
+        (v) => v.includes('location [^~ /noir/]') && v.includes('Cross-Origin-Embedder-Policy'),
+      ),
+    ).toBe(true)
+  })
+
+  it('fails when any location block omits the always flag on a shared header', () => {
+    const drifted = nginxConf.replace(
+      /(location \^~ \/assets\/ \{[\s\S]*?add_header X-Frame-Options "DENY") always;/,
+      '$1;',
+    )
+    const violations = checkNginxSecurityHeaderDrift(drifted)
+    expect(
+      violations.some(
+        (v) => v.includes('location [^~ /assets/]') && v.includes("missing the 'always' flag"),
+      ),
+    ).toBe(true)
+  })
+
+  it('fails when any location block changes a shared security header value', () => {
+    const drifted = nginxConf.replace(
+      /(location ~\* \\\.wasm\$ \{[\s\S]*?add_header X-Frame-Options ")DENY(" always;)/,
+      '$1SAMEORIGIN$2',
+    )
+    const violations = checkNginxSecurityHeaderDrift(drifted)
+    expect(
+      violations.some((v) => v.includes('X-Frame-Options') && v.includes('drifted from server block')),
+    ).toBe(true)
+  })
+
+  it('fails when the server-level CSP drifts from csp.ts', () => {
+    const drifted = nginxConf.replace(
+      buildNginxCspTemplate(),
+      "default-src 'self'; connect-src 'self' https: wss:",
+    )
+    const violations = checkNginxSecurityHeaderDrift(drifted)
+    expect(
+      violations.some(
+        (v) => v.includes('server block Content-Security-Policy drifted from csp.ts'),
+      ),
+    ).toBe(true)
+    expect(
+      violations.some((v) => v.includes('broad scheme wildcard (https:)')),
+    ).toBe(true)
   })
 })
 
@@ -403,5 +546,76 @@ describe('index.html – CSP meta tag for local dev', () => {
     const metaMatch = indexHtml.match(/<meta\s[^>]*http-equiv=["']Content-Security-Policy["'][^>]*>/i)
     expect(metaMatch).not.toBeNull()
     expect(metaMatch![0]).not.toContain('frame-ancestors')
+  })
+})
+
+// ─── 9. nginx.conf – COOP/COEP headers for cross-origin isolation ─────────────
+
+describe('nginx.conf – Cross-Origin-Opener-Policy / Cross-Origin-Embedder-Policy', () => {
+  const nginxConf = readFileSync(
+    resolve(__dirname, '..', 'nginx.conf'),
+    'utf8',
+  )
+
+  it('sets Cross-Origin-Opener-Policy: same-origin in the server block', () => {
+    expect(nginxConf).toMatch(
+      /add_header\s+Cross-Origin-Opener-Policy\s+"same-origin"\s+always/i,
+    )
+  })
+
+  it('sets Cross-Origin-Embedder-Policy: require-corp in the server block', () => {
+    expect(nginxConf).toMatch(
+      /add_header\s+Cross-Origin-Embedder-Policy\s+"require-corp"\s+always/i,
+    )
+  })
+
+  it('repeats COOP in the .wasm location block', () => {
+    const wasmIndex = nginxConf.indexOf('location ~* \\.wasm$')
+    const nextLocation = nginxConf.indexOf('location ~*', wasmIndex + 1)
+    const wasmBlock = nextLocation === -1 ? nginxConf.slice(wasmIndex) : nginxConf.slice(wasmIndex, nextLocation)
+    expect(wasmBlock).toContain('Cross-Origin-Opener-Policy')
+  })
+
+  it('repeats COEP in the .wasm location block', () => {
+    const wasmIndex = nginxConf.indexOf('location ~* \\.wasm$')
+    const nextLocation = nginxConf.indexOf('location ~*', wasmIndex + 1)
+    const wasmBlock = nextLocation === -1 ? nginxConf.slice(wasmIndex) : nginxConf.slice(wasmIndex, nextLocation)
+    expect(wasmBlock).toContain('Cross-Origin-Embedder-Policy')
+  })
+
+  it('repeats COOP in the static assets location block', () => {
+    const assetsIndex = nginxConf.indexOf('location ~* \\.(js|css|')
+    const nextLocation = nginxConf.indexOf('location ~*', assetsIndex + 1)
+    const assetsBlock = nextLocation === -1 ? nginxConf.slice(assetsIndex) : nginxConf.slice(assetsIndex, nextLocation)
+    expect(assetsBlock).toContain('Cross-Origin-Opener-Policy')
+  })
+
+  it('repeats COEP in the static assets location block', () => {
+    const assetsIndex = nginxConf.indexOf('location ~* \\.(js|css|')
+    const nextLocation = nginxConf.indexOf('location ~*', assetsIndex + 1)
+    const assetsBlock = nextLocation === -1 ? nginxConf.slice(assetsIndex) : nginxConf.slice(assetsIndex, nextLocation)
+    expect(assetsBlock).toContain('Cross-Origin-Embedder-Policy')
+  })
+
+  it('repeats COOP in the SPA fallback location block', () => {
+    const spaIndex = nginxConf.indexOf('location /')
+    const spaBlock = nginxConf.slice(spaIndex)
+    expect(spaBlock).toContain('Cross-Origin-Opener-Policy')
+  })
+
+  it('repeats COEP in the SPA fallback location block', () => {
+    const spaIndex = nginxConf.indexOf('location /')
+    const spaBlock = nginxConf.slice(spaIndex)
+    expect(spaBlock).toContain('Cross-Origin-Embedder-Policy')
+  })
+
+  it('uses the always flag on both COOP and COEP headers', () => {
+    // Each header appears 4 times (server + 3 location blocks), always with 'always' flag.
+    const coopMatches = nginxConf.match(/Cross-Origin-Opener-Policy[^;]*always/g)
+    const coepMatches = nginxConf.match(/Cross-Origin-Embedder-Policy[^;]*always/g)
+    expect(coopMatches).not.toBeNull()
+    expect(coopMatches!.length).toBeGreaterThanOrEqual(4)
+    expect(coepMatches).not.toBeNull()
+    expect(coepMatches!.length).toBeGreaterThanOrEqual(4)
   })
 })

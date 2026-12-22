@@ -8,11 +8,16 @@ This workspace contains the Stellar Soroban contracts for Harpocrates.
 contracts/harpocrates-registry
 ```
 
-`HarpocratesRegistry` stores evidence records for all identity tiers:
+[`HarpocratesRegistry`] stores evidence records for all identity tiers:
 
 - Tier 1 Silent Witness: anonymous Noir proof with nullifier protection.
 - Tier 2 Consistent Source: Stellar account signed source.
 - Tier 3 Public Seal: approved institutional issuer.
+
+For `add_schema` and `verify_selective_disclosure`, see the
+[Selective Disclosure specification](../docs/zk-selective-disclosure-spec.md)
+for the circuit statement, 352-byte public-input layout, schema/version checks,
+binding limits, and a reproducible age/country example.
 
 ## Build
 
@@ -20,6 +25,98 @@ contracts/harpocrates-registry
 cargo test
 stellar contract build
 ```
+
+## Proof TTL bounds
+
+`set_proof_ttl` and the timelocked `SetProofTtl` action accept TTL values
+from **1 second through 31,536,000 seconds (365 days)**, inclusive.
+Zero is not accepted as a configured TTL; leaving the setting unset retains
+`DEFAULT_PROOF_TTL_SECS = 0` for non-expiring proofs. Invalid configured
+values revert with `RegistryError::InvalidProofTtl` (code 121).
+
+Validation runs both when a timelock proposal is created and again when its
+action is dispatched.
+
+Focused checks:
+
+```bash
+cd contracts
+cargo test -p harpocrates-registry proof_ttl
+cargo test -p harpocrates-registry timelocked_proof_ttl
+cargo test -p harpocrates-registry error_abi
+cargo fmt --check
+```
+
+## Proof status and revocation ledger
+
+`get_proof_status(proof_id)` keeps returning `Valid`, `Revoked`, `Expired`, or
+`NotFound`. Existing status batch queries and assurance responses are unchanged.
+`get_proof_status_details(proof_id)` adds a detailed response:
+
+```rust
+pub struct ProofStatusDetails {
+    pub status: ProofVerificationStatus,
+    pub revoked_effective_ledger: Option<u32>,
+}
+```
+
+`revoked_effective_ledger` is the ledger sequence recorded when the proof first
+became revoked, not a Unix timestamp or the ledger in which a query runs. Single
+and batch revocation share this rule. Repeated revocation keeps the original
+effective ledger while preserving the existing lifecycle history and events.
+Revocation takes precedence over expiry, including after the expiry timestamp.
+
+For example, revoke a proof in ledger 100 and query it in ledger 150:
+
+```text
+Existing get_proof_status:         Revoked
+New get_proof_status_details:      { status: Revoked, revoked_effective_ledger: Some(100) }
+After another revocation at 150:   { status: Revoked, revoked_effective_ledger: Some(100) }
+```
+
+Valid, expired, and unknown proofs have `revoked_effective_ledger: None`. Proofs
+revoked before this feature also return `Revoked` with `None`: their historical
+ledger was not recorded. Neither querying nor repeating a legacy revocation
+backfills a ledger from the current sequence or guesses one from a timestamp.
+
+The effective ledger is stored under the additive persistent key
+`DataKey::ProofRevocationLedger(proof_id)`. Existing `ProofRecord` encodings,
+proof IDs, statement hashes, verifier-input encodings, and identity tiers are
+unchanged. No schema migration or new configuration is required. Storage
+maintenance must extend and restore this key together with `DataKey::Proof(proof_id)`
+for revoked proofs; read queries do not extend storage lifetimes. New code must
+not interpret an unknown effective ledger as a valid proof.
+
+Security: the existing admin authorization and atomic batch behavior apply to
+the new record. The query is public and read-only and exposes only existing
+status and a ledger number, never media, proof bytes, witnesses, or secrets.
+
+Focused coverage (synthetic fixtures only):
+
+```sh
+cd contracts
+cargo test -p harpocrates-registry test_proof_status_details
+cargo fmt --check
+cargo test
+cargo build --target wasm32v1-none --release
+```
+
+## Contract Version
+
+The registry exposes the crate release version on-chain via:
+
+```text
+version -> String
+```
+
+It returns the value of `env!("CARGO_PKG_VERSION")` from
+`contracts/contracts/harpocrates-registry/Cargo.toml`, so clients can
+confirm which contract release is deployed. This is distinct from
+the data-layout versions reported by `get_schema_version` and
+`get_storage_schema_version`.
+
+The function performs no storage access and requires no authorization,
+so it is safe to call from any client or monitoring probe.
 
 ## Contract Wasm Size Budget
 
@@ -52,7 +149,7 @@ cd contracts/contracts/harpocrates-registry
 make wasm-budget
 ```
 
-The module is host-side only (`#[cfg(not(target_arch = "wasm32"))]`), so the
+The module is host-side only (`#[config(not(target_arch = "wasm32"))]`), so the
 deployed artifact stays byte-identical to the pre-budget build, and no
 exported contract function, storage key, or event schema changes. The
 recorded baseline also pins the artifact's SHA-256 digest as an audit trail
@@ -62,7 +159,7 @@ and the budget module; no on-chain repair is required.
 ## Identity-Tier Property Tests
 
 Issue #345 adds focused property tests for identity-tier invariants in
-`contracts/harpocrates-registry/src/test_identity_tier_properties.rs`.
+`contracts/harpocrates-registry/src/test_identity_tier_properties.r`.
 
 The harness uses a deterministic LCG over reproducible seeds to generate
 registration sequences across Silent Witness (tier 1), Consistent Source
@@ -90,7 +187,7 @@ storage keys, or on-chain migration behavior.
 ## Registry State-Machine Fuzzing
 
 Issue #93 adds deterministic state-machine fuzzing for the registry contract in
-`contracts/harpocrates-registry/src/test_state_machine.rs`. The harness drives
+`contracts/harpocrates-registry/src/test_state_machine.r`. The harness drives
 the real Soroban contract boundary with bounded authorized and adversarial
 command streams, including duplicate proof/video/nullifier attempts, wrong
 admins, revoked and unknown issuers, invalid and oversized public inputs,
@@ -101,9 +198,9 @@ timed-out, or partial operations that must not reach contract storage.
 The oracle is an explicit model of registry storage and status semantics. After
 every generated command it checks:
 
-- `Proof`, `Video`, `Nullifier`, `Issuer`, `CredentialRoot`, `Verifier`,
+-` Proof`, `Video`, `Nullifier`, `Issuer`, `CredentialRoot`, `Verifier`,
   `ProofTtl`, and `RevocationRoot` query results match the model.
-- `get_proof_status` returns `Valid`, `Expired`, `Revoked`, or `NotFound`
+- `get_proof_status` returns `Valid`, `Expired`, `Revoked`, or `NotFound
   according to the modeled timestamp, TTL, and revocation state.
 - rejected transitions return the expected `RegistryError`, emit no contract
   event, and leave storage unchanged.
@@ -114,7 +211,7 @@ every generated command it checks:
 
 The CI corpus is the combination of curated adversarial sequences and fixed
 generated seeds in `REGRESSION_SEEDS`; it runs as part of normal
-`cargo test --workspace`, so no workflow or dependency upgrade is required.
+cargo test --workspace`, so no workflow or dependency upgrade is required.
 Local expansion is opt-in:
 
 ```bash
@@ -133,7 +230,7 @@ The model uses deterministic slot numbers and synthetic hashes only.
 ## Upgrade Compatibility Harness
 
 Issue #347 adds a focused upgrade compatibility harness in
-`contracts/harpocrates-registry/src/test_upgrade_compat.rs`. It drives the
+`contracts/harpocrates-registry/src/test_upgrade_compat.r`. It drives the
 real `upgrade_storage` / `get_storage_schema_version` boundary with:
 
 - positive V1 init + idempotent upgrade calls
@@ -191,13 +288,14 @@ Production observers continue to rely on existing typed events:
 ["issuer", "add", issuer]         => metadata_hash
 ["issuer", "revoke", issuer]      => {}
 ["verif", "set", verifier]        => {}
-["credroot", "add", root]         => metadata_hash, issued_at
-["credroot", "revoke", root]      => {}
+["credroot", "add", root]       => metadata_hash, issued_at
+["credroot", "revoke", root]    => {}
 ["admin", "propose", pending]     => current_admin
 ["admin", "cancel", pending]      => current_admin
-["admin", "accept", new_admin]    => previous_admin
+["admin", "accept", new_admin]     => previous_admin
 ["revroot", "set", root]          => {}
-["nonrev", "check", root]         => nullifier, revocation_root
+["revroot", "grace", "set", admin] => previous_grace_ledgers, new_grace_ledgers
+["nonrev", "check", root]        => nullifier, revocation_root
 ```
 
 Failures are observable as deterministic transaction reverts with typed
@@ -232,8 +330,16 @@ init
 get_storage_schema_version
 upgrade_storage
 propose_admin
+propose_admin_with_expiry
+propose_admin_with_revision
 cancel_admin_transfer
 accept_admin
+accept_admin_with_revision
+get_admin
+get_pending_admin
+get_role_invitation
+get_role_revision
+get_authority_revision
 get_schema_version
 is_admin
 is_issuer
@@ -250,6 +356,8 @@ register_anonymous
 register_anonymous_verified
 register_source
 register_seal
+preflight_statement
+preflight_tier_statement
 revoke_proof
 get_proof
 get_by_video
@@ -259,13 +367,20 @@ rotate_issuer
 finalize_issuer_rotation
 get_issuer_rotation
 is_issuer_verifiable
+get_role_revocation_readiness
 set_revocation_root
 get_revocation_root
 check_non_revocation
 get_proof_status
+get_proof_status_details
 get_proof_history
 get_proof_history_at
 get_proof_history_count
+get_authority_history
+get_approver_authority_history
+get_authority_history_at
+get_authority_history_count
+get_approver_history_count
 open_dispute
 respond_dispute
 resolve_dispute
@@ -282,6 +397,7 @@ pause
 unpause
 is_paused
 get_pause_state
+version
 ```
 
 ## Staged verifier rotation
@@ -313,21 +429,38 @@ The rotation state is persisted and can be inspected via `get_verifier_state`.
 
 Admin control uses a two-step transfer:
 
-1. The current admin calls `propose_admin`, which creates or replaces the pending
-   admin proposal.
-2. The pending admin calls `accept_admin` to complete the transfer.
+1. The current admin calls `propose_admin` (no expiry) or
+   `propose_admin_with_expiry` (bounded by `MAX_ROLE_INVITATION_TTL_SECS`),
+   which queues the pending admin nominee for the current authority revision.
+   If the same nominee already holds the active invitation, it is preserved
+   without side effects (its expiry is unchanged). If a different nominee holds
+   an active invitation for the same revision, the call is rejected with
+   `RoleConflict` (`#93`); the admin must call `cancel_admin_transfer` first to
+   replace it. An expired invitation can be replaced directly. Callers may use
+   `propose_admin_with_revision` to pass an expected authority revision.
+2. The pending admin calls `accept_admin` (or `accept_admin_with_revision`)
+   before expiry to complete the transfer. The contract verifies that the queued
+   proposal matches the current authority revision before accepting intent;
+   acceptance advances the monotonic authority revision (`get_role_revision`,
+   aliased as `get_authority_revision`).
 
-The current admin may call `cancel_admin_transfer` before acceptance. Proposals,
-cancellations, and acceptances emit `["admin", "propose"]`,
-`["admin", "cancel"]`, and `["admin", "accept"]` lifecycle events.
+Callers can inspect the invitation's lifecycle state (`Nonexistent`, `Active`,
+or `Expired`) and `expires_at` timestamp via `get_role_invitation` without
+mutating contract state or performing hidden cleanup. `get_pending_admin`
+remains read-only and returns `None` once an expiring invitation has lapsed.
+
+The current admin may call `cancel_admin_transfer` before acceptance (including
+to clear an expired invitation). Proposals, cancellations, and acceptances emit
+`["admin", "propose"]`, `["admin", "cancel"]`, and `["admin", "accept"]`
+lifecycle events.
 
 ### Storage compatibility
 
 The existing `DataKey::Admin` value and all existing record layouts are
-unchanged. `DataKey::PendingAdmin` is appended as a new, independent persistent
-storage key, so upgrading an initialized contract preserves its current admin
-and all existing registry data. An upgraded contract starts with no pending
-admin proposal.
+unchanged. `DataKey::PendingAdmin` and `DataKey::PendingAdminExpiry` are
+independent persistent storage keys, so upgrading an initialized contract
+preserves its current admin and all existing registry data. An upgraded
+contract starts with no pending admin proposal.
 
 ## Admin and issuer role separation (storage V2)
 
@@ -335,7 +468,7 @@ Registry administration and Tier 3 issuance are disjoint roles. The admin can
 manage protocol state, credential roots, verifiers, proofs, and the issuer
 allowlist, but an active admin address cannot be granted issuer authority.
 An active issuer cannot be proposed or accepted as admin. Both rejected paths
-return the stable, privacy-safe `RoleConflict` contract error (`#53`); no media,
+return the stable, privacy-safe `RoleConflict` contract error (`#93`); no media,
 metadata, witness, proof, or key material is included.
 
 `is_admin(address)` and `is_issuer(address)` expose the effective role without
@@ -366,11 +499,47 @@ that older artifact does not enforce disjoint roles and can grant the admin an
 issuer record again. Re-upgrade and revoke that issuer record before resuming
 issuer operations.
 
+## Institutional role revocation readiness report
+
+Before revoking an institutional key (e.g. Tier 3 Public Seal issuer or council member), operators and monitoring scripts can evaluate revocation impact and policy prerequisites in a single read-only call:
+
+```text
+get_role_revocation_readiness(role_address)
+```
+
+
+The call returns a `RoleRevocationReadinessReport` containing:
+- `role`: Evaluated account address.
+- `is_issuer`: True if an issuer record exists for the address.
+- `is_active_issuer`: True if the address holds active issuer authority.
+- `is_council_member`: True if the address is a member of the active admin council.
+- `is_admin`: True if the address holds registry administrator authority.
+- `delegations_affected`: Count of active delegations issued by this role that will be impacted by revocation.
+- `outstanding_approvals`: Count of open, unexpired council proposals currently approved by this role.
+- `pending_revocation_proposals`: Count of pending unexecuted revocation proposals targeting this role.
+- `revocation_proposal_approvals`: Highest approval count among pending revocation council proposals targeting this role.
+- `has_active_rotation_grace`: True if an unexpired rotation grace window is active for this issuer.
+- `council_governance_active`: True if multi-party admin council governance is currently effective.
+- `revocation_ready`: True if all prerequisites under the approved revocation policy are met. When council governance is active, this requires threshold approvals on a revocation proposal; under single-admin governance, active issuers can be revoked directly.
+
+The query is strictly read-only, non-panicking, and preserves evidence privacy.
+
 ## Timelocked Administration
 
 High-impact registry administrative actions (such as setting the primary verifier, revoking an issuer, setting proof TTL, and revoking credential roots) can be governed through a timelock mechanism to ensure transparency and community notice before execution. The workflow supports advance notice, admin cancellation, open execution after delay expiry, and admin emergency execution when immediate remediation is required.
 
 See [TIMELOCK.md](TIMELOCK.md) for action kinds, payload and target semantics, delays, cancellation and emergency rules, error codes, and events.
+
+## Admin Council Proposal Cancellations
+
+Use `cancel_council_proposal_reasoned` to cancel an admin council proposal
+with a `CouncilCancellationReason` code. The `CouncilProposalCancelled` event
+retains the proposal ID as its stable identity and includes the bounded reason
+code; do not include private notes or free-form text in cancellation events.
+The existing `cancel_council_proposal` entrypoint remains available for
+compatibility and emits `LegacyUnspecified` (code `0`). New integrations should
+use a specific reason code: `Superseded` (`1`), `InvalidAction` (`2`),
+`SecurityConcern` (`3`), `NoLongerNeeded` (`4`), or `Other` (`5`).
 
 ## Emergency Pause
 
@@ -400,6 +569,23 @@ Current Testnet verifier:
 ```text
 CCP2EQPKT5XAYTOARX3LGHNMJ37A6W2WY3H54MRIHEZVTVAZZPUSGZQJ
 ```
+
+## Statement Registration Preflight (#1199)
+
+Read-only entry points evaluate canonical public-field framing and active on-chain registry policy without mutating state, consuming caller quotas, or executing cryptographic verification:
+
+- `preflight_statement(env, video_hash, metadata_hash, envelope_version, proof_id, public_inputs, proof_len) -> StatementPreflightResult`
+- `preflight_tier_statement(env, tier, actor, video_hash, metadata_hash, envelope_version, proof_id) -> StatementPreflightResult`
+
+Both methods return a `StatementPreflightResult` struct:
+- `preflight_accepted`: `true` if public-field framing and current policy accept the candidate statement.
+- `cryptographically_verified`: **always `false`**.
+- `proof_stored`: **always `false`**.
+- `requires_crypto_verify`: **always `true`**.
+- `stage`: **always `PreflightStage::StructureAndPolicyOnly`**.
+- `registry_error_code`: non-zero `RegistryError` code when rejected by policy.
+- `codec_reject_code`: non-zero `RejectCode` when rejected by framing/canonicity.
+
 
 ## Receipt Digest Commitment (#337)
 
@@ -440,6 +626,7 @@ The registry emits typed Soroban events with `#[contractevent]`:
 ["admin", "cancel", pending]      => current_admin
 ["admin", "accept", new_admin]    => previous_admin
 ["revroot", "set", root]          => {}
+["revroot", "grace", "set", admin] => previous_grace_ledgers, new_grace_ledgers
 ["nonrev", "check", root]         => nullifier, revocation_root
 ["pause", "set", domain]          => paused_by, paused_at, expires_at
 ["pause", "clear", domain]        => unpaused_by, unpaused_at
@@ -501,7 +688,7 @@ returned in chronological order.
 | Function | Authorization | Effect |
 |----------|---------------|--------|
 | `verify_proof` | Admin | Records a verification event in history. |
-| `expire_proof` | Admin | Sets `status = STATUS_EXPIRED` and records history. Rejects if already expired. |
+| `expire_proof` | Admin | Sets `status = STATUS_EXPIRED`, records history, and emits `ProofExpired` with topics `[proof, expire, proof_id]` and payload `{reason_code, admin}`. Rejects revoked proofs with `ProofAlreadyRevoked` (#119) and explicitly expired proofs with `AlreadyExpired` (#17). Existing history events remain available to indexers. |
 | `correct_proof` | Admin | Updates `metadata_hash` and records history. Rejects if metadata is unchanged. |
 
 All registration functions and `revoke_proof` automatically record history.
@@ -517,6 +704,50 @@ All registration functions and `revoke_proof` automatically record history.
 
 Proofs registered before this feature have zero history entries. `get_proof_history`
 returns an empty vector for such proofs. The existing `ProofRecord` schema is unchanged.
+
+## Institutional Authority History
+
+The registry maintains an append-only, privacy-preserving audit trail of institutional authority transitions across administrative governance and evidence authorization boundaries:
+- Admin transfers (proposals, cancellations, acceptances).
+- Institutional issuer authority (additions, metadata updates, rotations, grace settlements, and direct/conflict revocations).
+- Emergency pause guardians (assignment and clearing).
+
+### Bounds and Anti-Denial-of-Service Properties
+
+- `MAX_AUTHORITY_HISTORY_PAGE = 50` caps the maximum number of entries returned by a single paginated query, protecting against unbounded iteration costs.
+- **Unbounded Iteration Protection**: In addition to global sequential indexing, every approver maintains an independent, 1-based sequential sequence index (`DataKey::ApproverAuthorityHistoryEntry(approver, seq)`). Approver-specific queries index directly into this sequential mapping in O(limit) time without scanning or iterating through historical approvers across the registry.
+- Queries with `limit == 0` or `limit > MAX_AUTHORITY_HISTORY_PAGE` fail closed with `RegistryError::HistoryLimitExceeded` (`#16`).
+
+### Query Interface
+
+```text
+get_authority_history(offset: u32, limit: u32) -> AuthorityHistoryPage
+get_approver_authority_history(approver: Address, offset: u32, limit: u32) -> AuthorityHistoryPage
+get_authority_history_at(reference: u32) -> Option<AuthorityHistoryEntry>
+get_authority_history_count() -> u32
+get_approver_history_count(approver: Address) -> u32
+```
+
+`AuthorityHistoryEntry` fields:
+- `reference: u32` — stable 1-based sequential reference.
+- `ledger_timestamp: u64` — ledger timestamp when the transition was committed on-chain.
+- `approver: Address` — the authority principal / approver whose role transitioned.
+- `role: u32` — institutional role code (`1 = Admin`, `2 = Issuer`, `3 = Guardian`).
+- `transition: u32` — transition code (`1 = Initialized`, `2 = Proposed`, `3 = Cancelled`, `4 = Accepted`, `5 = Added`, `6 = Revoked`, `7 = Rotated`, `8 = Finalized`, `9 = MetadataUpdated`, `10 = ConflictRevoked`).
+- `actor: Option<Address>` — authorized actor who executed the change.
+- `metadata_hash: Option<BytesN<32>>` — metadata commitment (e.g. issuer metadata hash), if applicable.
+
+`AuthorityHistoryPage` fields:
+- `entries: Vec<AuthorityHistoryEntry>`
+- `next_offset: u32`
+- `next_cursor: Option<u32>`
+- `total: u32`
+
+### Privacy and Fail-Closed Boundaries
+
+- Entries preserve evidence privacy: no media hashes, proof bytes, witnesses, or private keys are ever stored or emitted in authority history.
+- Historical queries are permissionless and read-only.
+- All newly added storage keys (`AuthorityHistorySeq`, `AuthorityHistoryEntry`, `ApproverAuthorityHistorySeq`, `ApproverAuthorityHistoryEntry`) are additive and backward-compatible.
 
 ## Dispute And Supersession
 
@@ -581,3 +812,14 @@ schedule-verifier-rotation.ps1
 activate-verifier-rotation.ps1
 rollback-verifier-rotation.ps1
 ```
+
+## Credential-root backfill bounds (#1758)
+
+Credential-root backfill staging is bounded to `MAX_ROOTS_BACKFILL_BATCH`
+(25 roots per call) and a total pending queue capacity of 250 roots.
+Already-indexed roots and duplicates already in the queue are skipped.
+Staging emits the `["credroot", "staged"]` event with the number of
+newly staged roots. Backfill processing remains batch-bounded; when all
+queued roots have been indexed, the queue and cursor are removed. The
+migration continues to recognize the legacy backfill storage key and
+cleans it up when processing completes.

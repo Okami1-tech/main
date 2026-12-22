@@ -40,34 +40,43 @@ noirup
 ## 2. Workspace Setup, Build, and Test Commands
 
 ### 2.1 Workspace Installation
-Install root and workspace dependencies:
+There is no root npm workspace. Install the JavaScript workspaces from their
+own directories and install the Python backend requirements separately:
 
 ```bash
-npm install
+cd frontend && npm ci
+cd ../cli && npm ci
+cd .. && python -m pip install -r backend/requirements.txt
 ```
 
 ## 2.2 Frontend Workspace
 
+Run frontend commands from `frontend/`:
+
 ```bash
 # Build frontend
-npm run build --workspace=frontend
+cd frontend
+npm run build
 
 # Run linter
-npm run lint --workspace=frontend
+npm run lint
 
 # Run component/unit tests
-npm run test --workspace=frontend
-
+npm run test
 ```
 
 ## 2.3 Backend Workspace
 
+The backend is a Flask/Python service, not an npm workspace. Run its checks
+from `backend/`:
+
 ```bash
-# Build backend
-npm run build --workspace=backend
+cd backend
+python -m pip install -r requirements.txt -r requirements-dev.txt pytest pytest-cov
 
 # Run unit/integration tests
-npm run test --workspace=backend
+python -m unittest discover -v
+python -m pytest -v
 ```
 
 ## 2.4 Soroban Smart Contracts (/contracts)
@@ -97,35 +106,33 @@ nargo test
 Each workspace with a test suite publishes its minimum coverage bar as a
 declarative JSON file under `devx/coverage/thresholds/<workspace>.json` (see
 `devx/coverage/README.md`). CI checks a workspace's coverage report against
-its thresholds file with the same script you can run locally:
+its thresholds file with the same entry point contributors run locally:
 
 ```bash
 python3 devx/coverage/check_coverage.py --workspace backend --report backend/coverage.json
 python3 devx/coverage/check_coverage.py --lint-thresholds
+python3 -m pytest devx/coverage/test_check_coverage.py -v
 ```
-
-The check fails closed: a missing report, invalid JSON, or a malformed
-thresholds file all count as a failure, never a silent pass.
 
 ## 3. Contributor Workflow Guidelines
 
-### ​3.1 Branch Naming Convention
-​Branches must use one of the following standard prefixes:
+### 3.1 Branch Naming Convention
+Branches must use one of the following standard prefixes:
 
 ```bash
-​feat/<short-description> — New features or functional enhancements
+feat/<short-description> — New features or functional enhancements
 
-​fix/<short-description> — Bug fixes or security patches
+fix/<short-description> — Bug fixes or security patches
 
-​docs/<short-description> — Documentation updates and guides
+docs/<short-description> — Documentation updates and guides
 
-​refactor/<short-description> — Code restructuring without logic changes
+refactor/<short-description> — Code restructuring without logic changes
 
-​test/<short-description> — Adding or updating unit/integration tests
+test/<short-description> — Adding or updating unit/integration tests
 ```
 
 ### 3.2 Conventional Commits
-​All commit messages must strictly adhere to the Conventional Commits format:
+All commit messages must strictly adhere to the Conventional Commits format:
 ```bash
 <type>(<scope>): <short description>
 
@@ -150,4 +157,63 @@ Every Pull Request must satisfy the following checklist before being merged:
 
 This project and everyone participating in it is governed by our [Code of Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold these standards. 
 
+For protocol vocabulary see [docs/glossary.md](docs/glossary.md).
+
 Please report unacceptable behavior to `conduct@<your-organization-domain>.com`.
+
+## 5. Local Pre-commit Checks
+
+To catch formatting, lint, and secret issues before they reach CI, install [pre-commit](https://pre-commit.com/):
+
+```bash
+pip install pre-commit
+pre-commit install
+```
+
+Then, on every commit, the hooks defined in `.pre-commit-config.yaml` will run automatically on relevant files. To check the whole repository:
+
+```bash
+pre-commit run --all-files
+```
+
+The configuration includes:
+
+- Standard checks (trailing whitespace, YAML/JSON validity, etc.)
+- Ruff for Python files in `backend/`, `devx/`, and `zk/`
+- ESLint for staged TypeScript/JavaScript files
+- `cargo fmt --check` for Rust contracts
+- The project's `devx/secret_scanner.py`
+
+These hooks complement (but do not replace) the existing CI jobs.
+
+### 5.1 Documented command check
+
+The contributor command check verifies that the commands in this guide and the
+linked contributor docs still reference committed entry points. It reports
+obsolete commands with the source document and line number, and runs in the
+release gate and before commits that touch contributor docs or `devx/`:
+
+```bash
+python3 devx/check_contributor_commands.py
+python3 -m pytest devx/test_check_contributor_commands.py -q
+```
+
+### 5.2 Duplicate top-level definitions
+
+The duplicate-definition check reports files that define the same top-level
+Python or TypeScript function more than once, which silently shadows the
+earlier implementation. Overload signatures (`@overload` in Python and
+body-less TypeScript overload declarations) as well as nested functions and
+class methods are excluded. Existing reviewed duplicates are recorded in
+`devx/duplicate_definition_baseline.json`; any new duplicate fails the check.
+
+```bash
+python3 devx/check_duplicate_definitions.py
+python3 devx/check_duplicate_definitions.py --no-baseline
+python3 -m pytest devx/test_check_duplicate_definitions.py -q
+```
+
+Run the check before opening a PR that adds or moves Python/TypeScript
+functions. To inspect every current duplicate while ignoring the baseline, pass
+`--no-baseline`; add a reviewed entry with its occurrence count to the baseline
+file when intentionally deferring a fix.

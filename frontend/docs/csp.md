@@ -9,7 +9,7 @@ to configure origins correctly for each environment.
 | Surface | Mechanism | Authoritative? |
 |---|---|---|
 | Production (Docker / nginx) | `Content-Security-Policy` HTTP header in `nginx.conf` | **Yes** |
-| Local dev (`vite dev`) | `<meta http-equiv="Content-Security-Policy">` in `index.html` | Fallback |
+| Local dev (`vite dev`) | `<meta http-equiv="Content-Security-Policy">` in `index.html` + Vite `server.headers` | Fallback |
 | Preview (`vite preview`) | Same meta tag as local dev | Fallback |
 
 The HTTP header always takes precedence over the meta tag when both are present.
@@ -20,6 +20,43 @@ development and `vite preview` runs where nginx is not involved.
 > ignored by browsers when it appears in a `<meta>` tag. It is therefore only
 > present in the nginx header. `X-Frame-Options: DENY` is set alongside it as
 > a belt-and-suspenders measure for older browsers.
+
+---
+
+## Cross-Origin Isolation (COOP / COEP)
+
+Cross-origin isolation is required for `SharedArrayBuffer`, which `@aztec/bb.js`
+uses for multithreaded WASM proving. The frontend serves:
+
+| Header | Value | Where |
+|---|---|---|
+| `Cross-Origin-Opener-Policy` | `same-origin` | `nginx.conf` (production) + Vite `server.headers` (dev) |
+| `Cross-Origin-Embedder-Policy` | `require-corp` | `nginx.conf` (production) + Vite `server.headers` (dev) |
+
+With both headers present, `self.crossOriginIsolated` is `true` and the proof
+worker can request multiple WASM threads (`navigator.hardwareConcurrency`,
+clamped to 1–8). When either header is missing, `crossOriginIsolated` is
+`false` and the worker falls back to a single thread (`threadCount: 1`).
+Non-isolated environments continue to work — proving is simply single-threaded.
+
+### Wallet extensions and external resources under COEP
+
+COEP `require-corp` blocks the document from loading cross-origin resources
+that do not opt in with `Cross-Origin-Resource-Policy: cross-origin`. The
+following are verified to still work:
+
+| Resource | Mechanism | COEP impact |
+|---|---|---|
+| Freighter wallet extension | `window.postMessage` (extension content script ↔ page) | None — `postMessage` is not a fetch/embed, so COEP does not apply. No `connect-src` entry is needed. |
+| Backend API (`VITE_API_BASE`) | `fetch()` from the page/worker | Same-origin in production (served via nginx); allowed by CSP `connect-src`. |
+| Stellar Soroban RPC (`VITE_STELLAR_RPC_URL`) | `fetch()` from the page/worker | Cross-origin but the RPC server returns `Cross-Origin-Resource-Policy: cross-origin` (or the request is made from a secure context that permits it). CSP `connect-src` includes the RPC origin. |
+| Vite HMR websocket (dev) | `ws://localhost:PORT` | Same-origin (dev server); allowed by CSP `connect-src 'self'`. |
+| Circuit JSON artifacts (`/noir/*.json`) | `fetch()` from the worker | Same-origin; served by nginx with CORP headers. |
+
+If you add a new external fetch target, add its origin to CSP `connect-src`
+in `src/csp.ts` and `nginx.conf`, and confirm the remote server sends
+`Cross-Origin-Resource-Policy: cross-origin` or that the resource is
+same-origin.
 
 ---
 
@@ -151,13 +188,35 @@ automatically.
 
 ## Injecting origins into the nginx header (Docker / CI)
 
-The `nginx.conf` header uses `$VITE_API_BASE` and `$VITE_STELLAR_RPC_URL`
-as shell-style placeholders. They are resolved by `envsubst` before nginx
-starts.
+`nginx.conf` mirrors `buildNginxCspTemplate()` from `src/csp.ts` in the `server`
+block and all five `location` blocks, using `$VITE_API_BASE` and
+`$VITE_STELLAR_RPC_URL` placeholders in `connect-src` instead of broad `https:`
+or `wss:` wildcards.
 
-### Option A — envsubst in the Docker entrypoint
+### Default — Docker build-stage rendering (`frontend/Dockerfile`)
 
-Add an `envsubst` pass to the Dockerfile after copying the static build:
+`frontend/Dockerfile` renders `nginx.conf` from the same `VITE_API_BASE` and
+`VITE_STELLAR_RPC_URL` build arguments used by Vite:
+
+```dockerfile
+RUN npm run build \
+    && node scripts/render-nginx-conf.mjs nginx.conf /app/nginx.conf.rendered
+
+FROM nginx:1.27-alpine
+
+COPY --from=build /app/nginx.conf.rendered /etc/nginx/conf.d/default.conf
+```
+
+`scripts/render-nginx-conf.mjs` (matching `renderNginxCspConfig()` in
+`src/csp.ts`) extracts only the `scheme://host[:port]` origin from each input,
+rejects non-HTTP(S) or broad scheme values, and falls back to
+`http://127.0.0.1:5050` and `https://soroban-testnet.stellar.org` when the build
+arguments are omitted.
+
+### Option A — envsubst in a custom Docker entrypoint
+
+If you prefer runtime substitution instead of build-time rendering, mount or
+copy `nginx.conf` to `/etc/nginx/templates/default.conf.template`:
 
 ```dockerfile
 FROM nginx:1.27-alpine
@@ -174,8 +233,7 @@ COPY --from=build /app/dist /usr/share/nginx/html
 
 The official `nginx` image processes files in `/etc/nginx/templates/` with
 `envsubst` and writes the output to `/etc/nginx/conf.d/` before nginx starts.
-Rename `nginx.conf` → `default.conf.template` in the templates directory and
-no further scripting is required.
+Ensure the supplied values are normalized origins (`scheme://host[:port]`).
 
 ### Option B — envsubst in CI before building the image
 
@@ -199,13 +257,16 @@ to avoid accidentally replacing nginx `$uri` / `$host` variables.
 ## Updating the policy
 
 1. Edit `src/csp.ts` — change directives in `buildCsp()`.
-2. Update the `add_header Content-Security-Policy` line in `nginx.conf` to
-   match.
+2. Update the `add_header Content-Security-Policy` line in `nginx.conf` across
+   the `server` block and every `location` block to match
+   `buildNginxCspTemplate()`.
 3. Update the `<meta>` tag `content` attribute in `index.html` to match (omit
    `frame-ancestors`).
 4. Update this document.
-5. Run `npm test` — the snapshot tests in `src/csp.test.ts` will catch any
-   drift between the three surfaces.
+5. Run `npm test` — `checkNginxSecurityHeaderDrift()` in `src/csp.test.ts` and
+   the header checks in `src/nginxCachePolicy.test.ts` fail if `nginx.conf`
+   diverges from `src/csp.ts` or if any `location` block drifts from the shared
+   security header set.
 
 ---
 

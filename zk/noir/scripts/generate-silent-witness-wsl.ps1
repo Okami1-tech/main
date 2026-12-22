@@ -11,7 +11,13 @@ param(
   [ValidatePattern('^[0-9]+$')]
   [string] $NullifierSecret,
 
-  [string] $OutputDir = ""
+  [string] $OutputDir = "",
+
+  [ValidatePattern('^[0-9]+$')]
+  [string] $VerifierScope = "0",
+
+  [ValidateRange(0, [int]::MaxValue)]
+  [int] $Epoch = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,15 +50,21 @@ if ($OutputDir) {
   $wslOutput = "/mnt/$outDrive/$outRest"
 }
 
-$args = @(
-  "chmod +x '$wslRepo/zk/noir/tools/jq' '$wslRepo/zk/noir/scripts/generate-silent-witness.sh'",
-  "export PATH='$wslRepo/zk/noir/tools':/home/enliven/.nargo/bin:/home/enliven/.bb:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-  "cd '$wslRepo'",
-  "bash zk/noir/scripts/generate-silent-witness.sh '$VideoHash' '$CredentialSecret' '$NullifierSecret'"
-)
+$pathEntries = @("'$wslRepo/zk/noir/tools'")
+$pathSetup = @(
+  "if [ -n `"`${NARGO_BIN:-}`" ]; then PATH=`"`$(dirname `"`$NARGO_BIN`"):`$PATH`"; fi",
+  "if [ -n `"`${BB_BIN:-}`" ]; then PATH=`"`$(dirname `"`$BB_BIN`"):`$PATH`"; fi",
+  "if [ -d `"`$HOME/.nargo/bin`" ]; then PATH=`"`$HOME/.nargo/bin:`$PATH`"; fi",
+  "if [ -d `"`$HOME/.bb`" ]; then PATH=`"`$HOME/.bb:`$PATH`"; fi",
+  "export PATH=$($pathEntries -join ':'):`"`$PATH`"",
+  "if ! command -v nargo >/dev/null 2>&1; then echo 'nargo not found on PATH or in `$HOME/.nargo/bin; install the version pinned in zk/toolchain.lock.json' >&2; exit 4; fi",
+  "if ! command -v bb >/dev/null 2>&1; then echo 'bb not found on PATH or in `$HOME/.bb; install the version pinned in zk/toolchain.lock.json' >&2; exit 4; fi"
+) -join "; "
 
+$cmd = "chmod +x '$wslRepo/zk/noir/tools/jq'; $pathSetup; cd '$wslRepo'; python3 zk/tools/build_circuits.py generate silent_witness '$VideoHash' '$CredentialSecret' '$NullifierSecret'"
 if ($wslOutput) {
-  $args[-1] = "$($args[-1]) '$wslOutput'"
+  $cmd += " --output-dir '$wslOutput'"
 }
+$cmd += " --verifier-scope '$VerifierScope' --epoch '$Epoch'"
 
-wsl bash -lc ($args -join "; ")
+wsl bash -lc $cmd
